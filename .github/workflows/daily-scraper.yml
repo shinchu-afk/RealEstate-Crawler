@@ -1,7 +1,7 @@
 name: 每日房地產新聞自動爬蟲
 on:
   schedule:
-    - cron: '0 0 * * *'
+    - cron: '12 0 * * *'
   workflow_dispatch:
 jobs:
   run-scraper:
