@@ -2,16 +2,33 @@ import os
 import json
 import re
 import time
+import xml.etree.ElementTree as ET
 from bs4 import BeautifulSoup
 import gspread
 import pandas as pd
 import requests
 
 # ==========================================
+# 0. 可調整參數
+# ==========================================
+# 內文篩選：關鍵字清單（偏商用不動產）
+INCLUDE_KEYWORDS = [
+    '廠房', '廠辦', '商辦', '辦公大樓', '商用不動產', '不動產', '土地', '地上權',
+    '工業區', '科學園區', '產業園區', '產專區', '重劃區', '都更', '危老',
+    '標售', '標租', '擴廠', '設廠', '壽險', '聯開', 'TOD', '物流', '倉儲',
+    '法拍', '建商', '推案', '實價登錄', '土建融', '建築融資', '北士科',
+]
+# 標題出現這些字就不收
+EXCLUDE_TITLE = r'(驗屋|裝潢|家具|風水|格局|開箱|凶宅|民俗)'
+# 內文至少命中幾個「不同」關鍵字才收（標題命中任一個就直接收）
+MIN_CONTENT_HITS = 2
+# 試算表只保留最近幾天的資料；0 = 全部保留
+KEEP_DAYS = 0
+
+# ==========================================
 # 1. 安全讀取金鑰並登入 Google Sheets
 # ==========================================
 print("🔑 正在讀取 GitHub Secrets 中的金鑰...")
-# 從環境變數讀取 JSON 字串，轉換成字典
 gcp_credentials_json = os.environ.get('GCP_CREDENTIALS')
 if not gcp_credentials_json:
     raise ValueError("找不到 GCP_CREDENTIALS 環境變數！請確認 GitHub Secrets 設定。")
@@ -20,7 +37,6 @@ creds_dict = json.loads(gcp_credentials_json)
 gc = gspread.service_account_from_dict(creds_dict)
 print("✅ 機器人授權成功！")
 
-# 你的試算表設定
 SHEET_URL = 'https://docs.google.com/spreadsheets/d/1Z8c0DNR2e1_YLraxnvzpEiPkOxjMbuUjI8OPQF8u9dA/edit'
 WORKSHEET_GID = 657062464
 
@@ -31,7 +47,7 @@ HEADERS = {
 }
 
 # ==========================================
-# 2. 內容萃取器與列表解析器 (邏輯不變)
+# 2. 內容萃取器
 # ==========================================
 def extract_real_date(art_soup):
     meta_time = art_soup.find('meta', attrs={'property': 'article:published_time'})
@@ -81,13 +97,13 @@ def extract_article_content(art_soup, source_url):
                     if text not in valid_texts: valid_texts.append(text)
             content = '\n'.join(valid_texts)
             if len(content) < 50:
-                 valid_texts = []
-                 for div in art_soup.find_all('div'):
-                     if not div.find('div'):
-                         text = div.get_text(strip=True)
-                         if len(text) > 35 and '延伸閱讀' not in text and '版權所有' not in text:
-                             if text not in valid_texts: valid_texts.append(text)
-                 content = '\n'.join(valid_texts)
+                valid_texts = []
+                for div in art_soup.find_all('div'):
+                    if not div.find('div'):
+                        text = div.get_text(strip=True)
+                        if len(text) > 35 and '延伸閱讀' not in text and '版權所有' not in text:
+                            if text not in valid_texts: valid_texts.append(text)
+                content = '\n'.join(valid_texts)
     except Exception:
         pass
     return content
@@ -95,27 +111,61 @@ def extract_article_content(art_soup, source_url):
 def clean_url(url: str) -> str:
     return url.split('?')[0]
 
+# ==========================================
+# 3. 列表解析器
+# ==========================================
 def parse_ltn_news() -> list:
     news_list = []
     url = 'https://estate.ltn.com.tw/news'
-    print(f'📰 正在抓取 自由地產天下...')
+    print('📰 正在抓取 自由地產天下...')
     try:
         res = requests.get(url, headers=HEADERS, timeout=12)
         res.encoding = 'utf-8'
-        if res.status_code == 200:
-            soup = BeautifulSoup(res.text, 'html.parser')
-            for a in soup.find_all('a', href=True):
-                href = a['href']
-                if '/article/' in href:
-                    title = a.get('title') or a.get_text(strip=True)
-                    if title and len(title) > 6:
-                        full_url = href if href.startswith('http') else f'https://estate.ltn.com.tw{href}'
-                        news_list.append({'來源網站': '自由地產天下', '新聞標題': re.sub(r'〈more〉|\.\.\.|\t|\r|\n', '', title).strip(), '新聞連結': clean_url(full_url)})
-    except Exception as e: print(f'   ❌ 自由地產解析失敗：{e}')
+        if res.status_code != 200:
+            print(f'   ⚠️ HTTP {res.status_code}，本頁略過')
+            return news_list
+        soup = BeautifulSoup(res.text, 'html.parser')
+        for a in soup.find_all('a', href=True):
+            href = a['href']
+            if '/article/' in href:
+                title = a.get('title') or a.get_text(strip=True)
+                if title and len(title) > 6:
+                    full_url = href if href.startswith('http') else f'https://estate.ltn.com.tw{href}'
+                    news_list.append({'來源網站': '自由地產天下',
+                                      '新聞標題': re.sub(r'〈more〉|\.\.\.|\t|\r|\n', '', title).strip(),
+                                      '新聞連結': clean_url(full_url)})
+        print(f'   ✅ 取得 {len(news_list)} 則')
+    except Exception as e:
+        print(f'   ❌ 自由地產解析失敗：{e}')
+    time.sleep(1)
+    return news_list
+
+def parse_ctee_rss(category: str, channel_name: str) -> list:
+    """工商時報分類 RSS，例如 h-highlights（房市焦點）"""
+    news_list = []
+    url = f'https://www.ctee.com.tw/rss_web/category/{category}'
+    print(f'📰 正在抓取 工商時報 RSS ({channel_name})...')
+    try:
+        res = requests.get(url, headers=HEADERS, timeout=12)
+        if res.status_code != 200:
+            print(f'   ⚠️ HTTP {res.status_code}，本頁略過')
+            return news_list
+        root = ET.fromstring(res.content)
+        for item in root.iter('item'):
+            title = (item.findtext('title') or '').strip()
+            link = (item.findtext('link') or '').strip()
+            if title and link:
+                news_list.append({'來源網站': f'工商時報 - {channel_name}',
+                                  '新聞標題': re.sub(r'\s+', ' ', title),
+                                  '新聞連結': clean_url(link)})
+        print(f'   ✅ 取得 {len(news_list)} 則')
+    except Exception as e:
+        print(f'   ❌ 工商時報 RSS 解析失敗：{e}')
     time.sleep(1)
     return news_list
 
 def parse_ctee_news(url: str, channel_name: str, code_prefix: str = None) -> list:
+    """工商時報網頁列表；code_prefix 可指定分類碼（房市 = 4306）"""
     news_list = []
     print(f'📰 正在抓取 工商時報 ({channel_name})...')
     try:
@@ -129,7 +179,6 @@ def parse_ctee_news(url: str, channel_name: str, code_prefix: str = None) -> lis
             href = a['href']
             if '/news/' not in href:
                 continue
-            # 有指定分類碼時，只收該分類（房市 = 4306xx）
             if code_prefix and not re.search(rf'-{code_prefix}\d{{2}}(?:\?|$)', href):
                 continue
             title = a.get('title') or a.get_text(strip=True)
@@ -150,26 +199,33 @@ def parse_udn_news(url: str, channel_name: str) -> list:
     try:
         res = requests.get(url, headers=HEADERS, timeout=12)
         res.encoding = 'utf-8'
-        if res.status_code == 200:
-            soup = BeautifulSoup(res.text, 'html.parser')
-            for a in soup.find_all('a', href=True):
-                href = a['href']
-                if '/story/' in href:
-                    title = a.get('title') or a.get_text(strip=True)
-                    if title and len(title) > 6:
-                        full_url = href if href.startswith('http') else f'https://money.udn.com{href}'
-                        news_list.append({'來源網站': f'經濟日報 - {channel_name}', '新聞標題': title, '新聞連結': clean_url(full_url)})
-    except Exception as e: print(f'   ❌ 經濟日報解析失敗：{e}')
+        if res.status_code != 200:
+            print(f'   ⚠️ HTTP {res.status_code}，本頁略過')
+            return news_list
+        soup = BeautifulSoup(res.text, 'html.parser')
+        for a in soup.find_all('a', href=True):
+            href = a['href']
+            if '/story/' in href:
+                title = a.get('title') or a.get_text(strip=True)
+                if title and len(title) > 6:
+                    full_url = href if href.startswith('http') else f'https://money.udn.com{href}'
+                    news_list.append({'來源網站': f'經濟日報 - {channel_name}',
+                                      '新聞標題': title.strip(),
+                                      '新聞連結': clean_url(full_url)})
+        print(f'   ✅ 取得 {len(news_list)} 則')
+    except Exception as e:
+        print(f'   ❌ 經濟日報解析失敗：{e}')
     time.sleep(1)
     return news_list
 
 # ==========================================
-# 3. 執行抓取與合併現有資料
+# 4. 執行抓取
 # ==========================================
 all_raw_news = []
 all_raw_news.extend(parse_ltn_news())
-all_raw_news.extend(parse_ctee_news('https://www.ctee.com.tw/livenews/house', '房市即時', '4306'))
-all_raw_news.extend(parse_ctee_news('https://www.ctee.com.tw/house', '房市', '4306'))
+all_raw_news.extend(parse_ctee_rss('h-highlights', '房市焦點'))
+all_raw_news.extend(parse_ctee_rss('city', '區域亮點'))
+all_raw_news.extend(parse_ctee_rss('h-market', '市場動態'))
 all_raw_news.extend(parse_ctee_news('https://www.ctee.com.tw/policy', '要聞'))
 all_raw_news.extend(parse_udn_news('https://money.udn.com/money/cate/5593', '房產焦點'))
 all_raw_news.extend(parse_udn_news('https://money.udn.com/money/cate/5591', '產業'))
@@ -182,15 +238,13 @@ if df_raw.empty:
 df_raw.drop_duplicates(subset=['新聞連結'], keep='first', inplace=True)
 df_raw.reset_index(drop=True, inplace=True)
 
-include_pattern = r'(廠房|廠辦|商辦|辦公|土地|工業區|科學園區|重劃區|都更|危老|標售|產專區|半導體|AI|擴廠|科技|壽險|捷運聯開|TOD|信義區|北士科|物流|億元|法拍|成交|建商|開發|房市|地產|政策|建設)'
-exclude_pattern = r'(驗屋|裝潢|家具|小資|首購|爛尾樓|居家|風水|格局|開箱|房貸族|凶宅|民俗)'
-is_ltn = df_raw['來源網站'] == '自由地產天下'
-keep_mask = (is_ltn | df_raw['新聞標題'].str.contains(include_pattern, regex=True, na=False)) & ~df_raw['新聞標題'].str.contains(exclude_pattern, regex=True, na=False)
-
-df_filtered = df_raw[keep_mask].copy()
-print(f'🎯 精選出 {len(df_filtered)} 筆，開始抓內文...')
+df_filtered = df_raw.copy()
+print(f'📥 列表共 {len(df_filtered)} 筆（去重後），開始抓內文...')
 print(df_filtered['來源網站'].value_counts().to_string())
 
+# ==========================================
+# 5. 抓內文
+# ==========================================
 pub_dates, news_contents = [], []
 for idx, row in df_filtered.iterrows():
     pub_date = time.strftime('%Y-%m-%d %H:%M')
@@ -204,7 +258,8 @@ for idx, row in df_filtered.iterrows():
                 pub_date = extract_real_date(art_soup)
                 content = extract_article_content(art_soup, row['新聞連結'])
                 if len(content) >= 20: break
-        except Exception: pass
+        except Exception:
+            pass
         time.sleep(1.5)
     pub_dates.append(pub_date)
     news_contents.append(content)
@@ -212,12 +267,36 @@ for idx, row in df_filtered.iterrows():
 
 df_filtered['發布日期'] = pub_dates
 df_filtered['新聞內文'] = news_contents
+
+# ==========================================
+# 6. 依「標題＋內文」篩選
+# ==========================================
+include_title_pattern = '|'.join(map(re.escape, INCLUDE_KEYWORDS))
+
+def count_hits(text: str) -> int:
+    return sum(1 for kw in INCLUDE_KEYWORDS if kw in text)
+
+title_hit   = df_filtered['新聞標題'].str.contains(include_title_pattern, regex=True, na=False)
+content_hit = df_filtered['新聞內文'].apply(lambda t: count_hits(str(t)) >= MIN_CONTENT_HITS)
+no_content  = df_filtered['新聞內文'].str.len().fillna(0) < 20
+title_bad   = df_filtered['新聞標題'].str.contains(EXCLUDE_TITLE, regex=True, na=False)
+
+keep_mask = (title_hit | content_hit | no_content) & ~title_bad
+
+print(f'🎯 內文篩選：{len(df_filtered)} 筆 → 保留 {keep_mask.sum()} 筆')
+print(f'   標題命中 {title_hit.sum()}｜內文命中 {content_hit.sum()}｜'
+      f'內文空白保留 {(no_content & ~title_hit & ~content_hit).sum()}｜排除 {title_bad.sum()}')
+
+df_filtered = df_filtered[keep_mask].copy()
+print('   保留後各來源筆數：')
+print(df_filtered['來源網站'].value_counts().to_string())
+
 df_filtered = df_filtered[['發布日期', '來源網站', '新聞標題', '新聞內文', '新聞連結']]
 
 # ==========================================
-# 4. 直接讀取試算表舊資料並合併去重
+# 7. 讀取試算表舊資料、合併去重、寫回
 # ==========================================
-print(f'☁️ 正在讀取 Google 試算表現有資料以進行合併去重...')
+print('☁️ 正在讀取 Google 試算表現有資料以進行合併去重...')
 worksheet = gc.open_by_url(SHEET_URL).get_worksheet_by_id(WORKSHEET_GID)
 existing_data = worksheet.get_all_values()
 
@@ -233,10 +312,15 @@ df_combined.drop_duplicates(subset=['新聞連結'], keep='first', inplace=True)
 
 if '發布日期' in df_combined.columns:
     df_combined.sort_values(by='發布日期', ascending=False, inplace=True)
+    if KEEP_DAYS > 0:
+        cutoff = (pd.Timestamp.now() - pd.Timedelta(days=KEEP_DAYS)).strftime('%Y-%m-%d')
+        before = len(df_combined)
+        df_combined = df_combined[df_combined['發布日期'].astype(str) >= cutoff]
+        print(f'🧹 只保留 {KEEP_DAYS} 天內資料：{before} → {len(df_combined)} 筆')
 
 print(f'☁️ 準備將 {len(df_combined)} 筆資料同步覆蓋至 Google 試算表...')
 worksheet.clear()
 df_combined = df_combined.fillna('')
 data_to_write = [df_combined.columns.values.tolist()] + df_combined.values.tolist()
 worksheet.update(data_to_write)
-print(f'🎉 成功！試算表已完成自動更新。')
+print('🎉 成功！試算表已完成自動更新。')
