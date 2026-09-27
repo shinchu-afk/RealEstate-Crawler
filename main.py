@@ -56,18 +56,25 @@ HEADERS = {
 # ==========================================
 # 2. 共用抓取函式
 # ==========================================
+PAGE_CACHE = {}   # 成功抓過的頁面暫存，避免同一篇文章抓兩次
+
 def fetch(url: str, timeout: int = 12):
     """先用 requests；遇到 403 且有 curl_cffi 時，改用模擬瀏覽器重試。回傳 (status_code, text)"""
+    if url in PAGE_CACHE:
+        return 200, PAGE_CACHE[url]
     res = requests.get(url, headers=HEADERS, timeout=timeout)
     res.encoding = 'utf-8'
-    if res.status_code == 403 and HAS_CFFI:
+    status, text = res.status_code, res.text
+    if status == 403 and HAS_CFFI:
         try:
             res2 = cffi_requests.get(url, impersonate='chrome', timeout=timeout)
             res2.encoding = 'utf-8'
-            return res2.status_code, res2.text
+            status, text = res2.status_code, res2.text
         except Exception:
             pass
-    return res.status_code, res.text
+    if status == 200:
+        PAGE_CACHE[url] = text
+    return status, text
 
 def is_cloudflare_block(status: int, text: str) -> bool:
     return status == 403 and 'Just a moment' in text[:500]
@@ -193,6 +200,42 @@ def parse_ctee_news(url: str, channel_name: str, code_prefix: str = None) -> lis
     time.sleep(1)
     return news_list
 
+def harvest_ctee_links(seed_urls: list, channel_name: str, code_prefix: str = '4306',
+                       max_seeds: int = 8) -> list:
+    """房市列表頁被 Cloudflare 擋，但文章頁沒有被擋：
+    進入已知的房市文章，從側欄／延伸閱讀收集其他同分類文章連結"""
+    news_list = []
+    seen = set(seed_urls)
+    seeds = seed_urls[:max_seeds]
+    print(f'📰 正在從 {len(seeds)} 篇工商房市文章收集延伸連結...')
+    for seed in seeds:
+        try:
+            status, text = fetch(seed, timeout=10)
+            if status != 200:
+                continue
+            soup = BeautifulSoup(text, 'html.parser')
+            for a in soup.find_all('a', href=True):
+                href = a['href']
+                if '/news/' not in href:
+                    continue
+                if not re.search(rf'-{code_prefix}\d{{2}}(?:\?|$)', href):
+                    continue
+                full_url = clean_url(href if href.startswith('http') else f'https://www.ctee.com.tw{href}')
+                if full_url in seen:
+                    continue
+                title = a.get('title') or a.get_text(strip=True)
+                if not title or len(title) <= 6:
+                    continue
+                seen.add(full_url)
+                news_list.append({'來源網站': f'工商時報 - {channel_name}',
+                                  '新聞標題': re.sub(r'\s+', ' ', title).strip(),
+                                  '新聞連結': full_url})
+        except Exception:
+            pass
+        time.sleep(0.5)
+    print(f'   ✅ 取得 {len(news_list)} 則')
+    return news_list
+
 def parse_udn_news(url: str, channel_name: str) -> list:
     news_list = []
     print(f'📰 正在抓取 經濟日報 ({channel_name})...')
@@ -222,11 +265,10 @@ def parse_udn_news(url: str, channel_name: str) -> list:
 # ==========================================
 all_raw_news = []
 all_raw_news.extend(parse_ltn_news())
-all_raw_news.extend(parse_ctee_news('https://www.ctee.com.tw/house/h-highlights', '房市焦點', '4306'))
-all_raw_news.extend(parse_ctee_news('https://www.ctee.com.tw/house/city', '區域亮點', '4306'))
-all_raw_news.extend(parse_ctee_news('https://www.ctee.com.tw/house/h-market', '市場動態', '4306'))
-all_raw_news.extend(parse_ctee_news('https://www.ctee.com.tw/livenews/house', '房市即時', '4306'))
-all_raw_news.extend(parse_ctee_news('https://www.ctee.com.tw/', '房市(首頁)', '4306'))
+# 工商房市：/house 與 /livenews 列表頁被 Cloudflare 擋，改從首頁房市區塊＋文章頁側欄收集
+ctee_home_house = parse_ctee_news('https://www.ctee.com.tw/', '房市(首頁)', '4306')
+all_raw_news.extend(ctee_home_house)
+all_raw_news.extend(harvest_ctee_links([n['新聞連結'] for n in ctee_home_house], '房市(延伸)'))
 all_raw_news.extend(parse_ctee_news('https://www.ctee.com.tw/policy', '要聞'))
 all_raw_news.extend(parse_udn_news('https://money.udn.com/money/cate/5593', '房產焦點'))
 all_raw_news.extend(parse_udn_news('https://money.udn.com/money/cate/5591', '產業'))
