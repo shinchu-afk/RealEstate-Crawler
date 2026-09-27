@@ -141,26 +141,36 @@ def parse_ltn_news() -> list:
     return news_list
 
 def parse_ctee_rss(category: str, channel_name: str) -> list:
-    """工商時報分類 RSS，例如 h-highlights（房市焦點）"""
+    """工商時報分類 RSS（用正規表示式解析，不怕 XML 格式小錯誤）"""
+    import html as html_lib
     news_list = []
     url = f'https://www.ctee.com.tw/rss_web/category/{category}'
     print(f'📰 正在抓取 工商時報 RSS ({channel_name})...')
     try:
-        res = requests.get(url, headers=HEADERS, timeout=12)
+        res = requests.get(url, headers=HEADERS, timeout=15)
+        print(f'   HTTP {res.status_code}，{len(res.content)} bytes')
         if res.status_code != 200:
-            print(f'   ⚠️ HTTP {res.status_code}，本頁略過')
+            print('   回應開頭：' + res.text[:200].replace('\n', ' '))
             return news_list
-        root = ET.fromstring(res.content)
-        for item in root.iter('item'):
-            title = (item.findtext('title') or '').strip()
-            link = (item.findtext('link') or '').strip()
+        text = res.content.decode('utf-8', errors='ignore')
+        items = re.findall(r'<item>(.*?)</item>', text, re.S)
+        if not items:
+            print('   ⚠️ 找不到 <item>，回應開頭：' + text[:200].replace('\n', ' '))
+        for it in items:
+            t = re.search(r'<title>(.*?)</title>', it, re.S)
+            l = re.search(r'<link>(.*?)</link>', it, re.S)
+            if not (t and l):
+                continue
+            title = re.sub(r'<!\[CDATA\[|\]\]>', '', t.group(1))
+            title = re.sub(r'\s+', ' ', html_lib.unescape(title)).strip()
+            link = l.group(1).strip()
             if title and link:
                 news_list.append({'來源網站': f'工商時報 - {channel_name}',
-                                  '新聞標題': re.sub(r'\s+', ' ', title),
+                                  '新聞標題': title,
                                   '新聞連結': clean_url(link)})
         print(f'   ✅ 取得 {len(news_list)} 則')
     except Exception as e:
-        print(f'   ❌ 工商時報 RSS 解析失敗：{e}')
+        print(f'   ❌ 工商時報 RSS 解析失敗：{type(e).__name__}：{e}')
     time.sleep(1)
     return news_list
 
