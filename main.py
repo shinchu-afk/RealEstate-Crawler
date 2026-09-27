@@ -115,22 +115,32 @@ def parse_ltn_news() -> list:
     time.sleep(1)
     return news_list
 
-def parse_ctee_news(url: str, channel_name: str) -> list:
+def parse_ctee_news(url: str, channel_name: str, code_prefix: str = None) -> list:
     news_list = []
     print(f'📰 正在抓取 工商時報 ({channel_name})...')
     try:
         res = requests.get(url, headers=HEADERS, timeout=12)
         res.encoding = 'utf-8'
-        if res.status_code == 200:
-            soup = BeautifulSoup(res.text, 'html.parser')
-            for a in soup.find_all('a', href=True):
-                href = a['href']
-                if '/news/' in href:
-                    title = a.get('title') or a.get_text(strip=True)
-                    if title and len(title) > 6:
-                        full_url = href if href.startswith('http') else f'https://www.ctee.com.tw{href}'
-                        news_list.append({'來源網站': f'工商時報 - {channel_name}', '新聞標題': title, '新聞連結': clean_url(full_url)})
-    except Exception as e: print(f'   ❌ 工商時報解析失敗：{e}')
+        if res.status_code != 200:
+            print(f'   ⚠️ HTTP {res.status_code}，本頁略過')
+            return news_list
+        soup = BeautifulSoup(res.text, 'html.parser')
+        for a in soup.find_all('a', href=True):
+            href = a['href']
+            if '/news/' not in href:
+                continue
+            # 有指定分類碼時，只收該分類（房市 = 4306xx）
+            if code_prefix and not re.search(rf'-{code_prefix}\d{{2}}(?:\?|$)', href):
+                continue
+            title = a.get('title') or a.get_text(strip=True)
+            if title and len(title) > 6:
+                full_url = href if href.startswith('http') else f'https://www.ctee.com.tw{href}'
+                news_list.append({'來源網站': f'工商時報 - {channel_name}',
+                                  '新聞標題': title.strip(),
+                                  '新聞連結': clean_url(full_url)})
+        print(f'   ✅ 取得 {len(news_list)} 則')
+    except Exception as e:
+        print(f'   ❌ 工商時報解析失敗：{e}')
     time.sleep(1)
     return news_list
 
@@ -158,7 +168,8 @@ def parse_udn_news(url: str, channel_name: str) -> list:
 # ==========================================
 all_raw_news = []
 all_raw_news.extend(parse_ltn_news())
-all_raw_news.extend(parse_ctee_news('https://www.ctee.com.tw/house', '房市'))
+all_raw_news.extend(parse_ctee_news('https://www.ctee.com.tw/livenews/house', '房市即時', '4306'))
+all_raw_news.extend(parse_ctee_news('https://www.ctee.com.tw/house', '房市', '4306'))
 all_raw_news.extend(parse_ctee_news('https://www.ctee.com.tw/policy', '要聞'))
 all_raw_news.extend(parse_udn_news('https://money.udn.com/money/cate/5593', '房產焦點'))
 all_raw_news.extend(parse_udn_news('https://money.udn.com/money/cate/5591', '產業'))
