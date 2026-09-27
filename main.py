@@ -189,6 +189,7 @@ keep_mask = (is_ltn | df_raw['新聞標題'].str.contains(include_pattern, regex
 
 df_filtered = df_raw[keep_mask].copy()
 print(f'🎯 精選出 {len(df_filtered)} 筆，開始抓內文...')
+print(df_filtered['來源網站'].value_counts().to_string())
 
 pub_dates, news_contents = [], []
 for idx, row in df_filtered.iterrows():
