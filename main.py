@@ -2,11 +2,17 @@ import os
 import json
 import re
 import time
-import xml.etree.ElementTree as ET
 from bs4 import BeautifulSoup
 import gspread
 import pandas as pd
 import requests
+
+# curl_cffi 為選用：有安裝就在被 Cloudflare 擋（403）時自動改用它重試
+try:
+    from curl_cffi import requests as cffi_requests
+    HAS_CFFI = True
+except ImportError:
+    HAS_CFFI = False
 
 # ==========================================
 # 0. 可調整參數
@@ -19,7 +25,7 @@ INCLUDE_KEYWORDS = [
     '法拍', '建商', '推案', '實價登錄', '土建融', '建築融資', '北士科',
 ]
 # 標題出現這些字就不收
-EXCLUDE_TITLE = r'(驗屋|裝潢|家具|風水|格局|開箱|凶宅|民俗)'
+EXCLUDE_TITLE = r'(?:驗屋|裝潢|家具|風水|格局|開箱|凶宅|民俗)'
 # 內文至少命中幾個「不同」關鍵字才收（標題命中任一個就直接收）
 MIN_CONTENT_HITS = 2
 # 試算表只保留最近幾天的資料；0 = 全部保留
@@ -36,6 +42,7 @@ if not gcp_credentials_json:
 creds_dict = json.loads(gcp_credentials_json)
 gc = gspread.service_account_from_dict(creds_dict)
 print("✅ 機器人授權成功！")
+print(f"   curl_cffi 備援：{'已啟用' if HAS_CFFI else '未安裝（僅使用 requests）'}")
 
 SHEET_URL = 'https://docs.google.com/spreadsheets/d/1Z8c0DNR2e1_YLraxnvzpEiPkOxjMbuUjI8OPQF8u9dA/edit'
 WORKSHEET_GID = 657062464
@@ -47,7 +54,29 @@ HEADERS = {
 }
 
 # ==========================================
-# 2. 內容萃取器
+# 2. 共用抓取函式
+# ==========================================
+def fetch(url: str, timeout: int = 12):
+    """先用 requests；遇到 403 且有 curl_cffi 時，改用模擬瀏覽器重試。回傳 (status_code, text)"""
+    res = requests.get(url, headers=HEADERS, timeout=timeout)
+    res.encoding = 'utf-8'
+    if res.status_code == 403 and HAS_CFFI:
+        try:
+            res2 = cffi_requests.get(url, impersonate='chrome', timeout=timeout)
+            res2.encoding = 'utf-8'
+            return res2.status_code, res2.text
+        except Exception:
+            pass
+    return res.status_code, res.text
+
+def is_cloudflare_block(status: int, text: str) -> bool:
+    return status == 403 and 'Just a moment' in text[:500]
+
+def clean_url(url: str) -> str:
+    return url.split('?')[0]
+
+# ==========================================
+# 3. 內容萃取器
 # ==========================================
 def extract_real_date(art_soup):
     meta_time = art_soup.find('meta', attrs={'property': 'article:published_time'})
@@ -108,23 +137,19 @@ def extract_article_content(art_soup, source_url):
         pass
     return content
 
-def clean_url(url: str) -> str:
-    return url.split('?')[0]
-
 # ==========================================
-# 3. 列表解析器
+# 4. 列表解析器
 # ==========================================
 def parse_ltn_news() -> list:
     news_list = []
     url = 'https://estate.ltn.com.tw/news'
     print('📰 正在抓取 自由地產天下...')
     try:
-        res = requests.get(url, headers=HEADERS, timeout=12)
-        res.encoding = 'utf-8'
-        if res.status_code != 200:
-            print(f'   ⚠️ HTTP {res.status_code}，本頁略過')
+        status, text = fetch(url)
+        if status != 200:
+            print(f'   ⚠️ HTTP {status}{"（Cloudflare 驗證）" if is_cloudflare_block(status, text) else ""}，本頁略過')
             return news_list
-        soup = BeautifulSoup(res.text, 'html.parser')
+        soup = BeautifulSoup(text, 'html.parser')
         for a in soup.find_all('a', href=True):
             href = a['href']
             if '/article/' in href:
@@ -140,51 +165,16 @@ def parse_ltn_news() -> list:
     time.sleep(1)
     return news_list
 
-def parse_ctee_rss(category: str, channel_name: str) -> list:
-    """工商時報分類 RSS（用正規表示式解析，不怕 XML 格式小錯誤）"""
-    import html as html_lib
-    news_list = []
-    url = f'https://www.ctee.com.tw/rss_web/category/{category}'
-    print(f'📰 正在抓取 工商時報 RSS ({channel_name})...')
-    try:
-        res = requests.get(url, headers=HEADERS, timeout=15)
-        print(f'   HTTP {res.status_code}，{len(res.content)} bytes')
-        if res.status_code != 200:
-            print('   回應開頭：' + res.text[:200].replace('\n', ' '))
-            return news_list
-        text = res.content.decode('utf-8', errors='ignore')
-        items = re.findall(r'<item>(.*?)</item>', text, re.S)
-        if not items:
-            print('   ⚠️ 找不到 <item>，回應開頭：' + text[:200].replace('\n', ' '))
-        for it in items:
-            t = re.search(r'<title>(.*?)</title>', it, re.S)
-            l = re.search(r'<link>(.*?)</link>', it, re.S)
-            if not (t and l):
-                continue
-            title = re.sub(r'<!\[CDATA\[|\]\]>', '', t.group(1))
-            title = re.sub(r'\s+', ' ', html_lib.unescape(title)).strip()
-            link = l.group(1).strip()
-            if title and link:
-                news_list.append({'來源網站': f'工商時報 - {channel_name}',
-                                  '新聞標題': title,
-                                  '新聞連結': clean_url(link)})
-        print(f'   ✅ 取得 {len(news_list)} 則')
-    except Exception as e:
-        print(f'   ❌ 工商時報 RSS 解析失敗：{type(e).__name__}：{e}')
-    time.sleep(1)
-    return news_list
-
 def parse_ctee_news(url: str, channel_name: str, code_prefix: str = None) -> list:
     """工商時報網頁列表；code_prefix 可指定分類碼（房市 = 4306）"""
     news_list = []
     print(f'📰 正在抓取 工商時報 ({channel_name})...')
     try:
-        res = requests.get(url, headers=HEADERS, timeout=12)
-        res.encoding = 'utf-8'
-        if res.status_code != 200:
-            print(f'   ⚠️ HTTP {res.status_code}，本頁略過')
+        status, text = fetch(url)
+        if status != 200:
+            print(f'   ⚠️ HTTP {status}{"（Cloudflare 驗證）" if is_cloudflare_block(status, text) else ""}，本頁略過')
             return news_list
-        soup = BeautifulSoup(res.text, 'html.parser')
+        soup = BeautifulSoup(text, 'html.parser')
         for a in soup.find_all('a', href=True):
             href = a['href']
             if '/news/' not in href:
@@ -195,7 +185,7 @@ def parse_ctee_news(url: str, channel_name: str, code_prefix: str = None) -> lis
             if title and len(title) > 6:
                 full_url = href if href.startswith('http') else f'https://www.ctee.com.tw{href}'
                 news_list.append({'來源網站': f'工商時報 - {channel_name}',
-                                  '新聞標題': title.strip(),
+                                  '新聞標題': re.sub(r'\s+', ' ', title).strip(),
                                   '新聞連結': clean_url(full_url)})
         print(f'   ✅ 取得 {len(news_list)} 則')
     except Exception as e:
@@ -207,12 +197,11 @@ def parse_udn_news(url: str, channel_name: str) -> list:
     news_list = []
     print(f'📰 正在抓取 經濟日報 ({channel_name})...')
     try:
-        res = requests.get(url, headers=HEADERS, timeout=12)
-        res.encoding = 'utf-8'
-        if res.status_code != 200:
-            print(f'   ⚠️ HTTP {res.status_code}，本頁略過')
+        status, text = fetch(url)
+        if status != 200:
+            print(f'   ⚠️ HTTP {status}{"（Cloudflare 驗證）" if is_cloudflare_block(status, text) else ""}，本頁略過')
             return news_list
-        soup = BeautifulSoup(res.text, 'html.parser')
+        soup = BeautifulSoup(text, 'html.parser')
         for a in soup.find_all('a', href=True):
             href = a['href']
             if '/story/' in href:
@@ -229,13 +218,13 @@ def parse_udn_news(url: str, channel_name: str) -> list:
     return news_list
 
 # ==========================================
-# 4. 執行抓取
+# 5. 執行抓取
 # ==========================================
 all_raw_news = []
 all_raw_news.extend(parse_ltn_news())
-all_raw_news.extend(parse_ctee_rss('h-highlights', '房市焦點'))
-all_raw_news.extend(parse_ctee_rss('city', '區域亮點'))
-all_raw_news.extend(parse_ctee_rss('h-market', '市場動態'))
+all_raw_news.extend(parse_ctee_news('https://www.ctee.com.tw/house/h-highlights', '房市焦點', '4306'))
+all_raw_news.extend(parse_ctee_news('https://www.ctee.com.tw/house/city', '區域亮點', '4306'))
+all_raw_news.extend(parse_ctee_news('https://www.ctee.com.tw/house/h-market', '市場動態', '4306'))
 all_raw_news.extend(parse_ctee_news('https://www.ctee.com.tw/policy', '要聞'))
 all_raw_news.extend(parse_udn_news('https://money.udn.com/money/cate/5593', '房產焦點'))
 all_raw_news.extend(parse_udn_news('https://money.udn.com/money/cate/5591', '產業'))
@@ -253,7 +242,7 @@ print(f'📥 列表共 {len(df_filtered)} 筆（去重後），開始抓內文..
 print(df_filtered['來源網站'].value_counts().to_string())
 
 # ==========================================
-# 5. 抓內文
+# 6. 抓內文
 # ==========================================
 pub_dates, news_contents = [], []
 for idx, row in df_filtered.iterrows():
@@ -261,10 +250,9 @@ for idx, row in df_filtered.iterrows():
     content = ""
     for attempt in range(2):
         try:
-            art_res = requests.get(row['新聞連結'], headers=HEADERS, timeout=10)
-            art_res.encoding = 'utf-8'
-            if art_res.status_code == 200:
-                art_soup = BeautifulSoup(art_res.text, 'html.parser')
+            status, text = fetch(row['新聞連結'], timeout=10)
+            if status == 200:
+                art_soup = BeautifulSoup(text, 'html.parser')
                 pub_date = extract_real_date(art_soup)
                 content = extract_article_content(art_soup, row['新聞連結'])
                 if len(content) >= 20: break
@@ -279,7 +267,7 @@ df_filtered['發布日期'] = pub_dates
 df_filtered['新聞內文'] = news_contents
 
 # ==========================================
-# 6. 依「標題＋內文」篩選
+# 7. 依「標題＋內文」篩選
 # ==========================================
 include_title_pattern = '|'.join(map(re.escape, INCLUDE_KEYWORDS))
 
@@ -304,7 +292,7 @@ print(df_filtered['來源網站'].value_counts().to_string())
 df_filtered = df_filtered[['發布日期', '來源網站', '新聞標題', '新聞內文', '新聞連結']]
 
 # ==========================================
-# 7. 讀取試算表舊資料、合併去重、寫回
+# 8. 讀取試算表舊資料、合併去重、寫回
 # ==========================================
 print('☁️ 正在讀取 Google 試算表現有資料以進行合併去重...')
 worksheet = gc.open_by_url(SHEET_URL).get_worksheet_by_id(WORKSHEET_GID)
