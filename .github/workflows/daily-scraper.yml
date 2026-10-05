@@ -1,22 +1,53 @@
 name: 每日房地產新聞自動爬蟲
 on:
   schedule:
-    - cron: '12 0 * * *'
+    # UTC 00:00~03:55 每5分鐘一次 = 台灣時間 08:00~11:55（時段可自行調整）
+    - cron: '*/5 0-3 * * *'
   workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: news-scraper
+  cancel-in-progress: false
+
 jobs:
   run-scraper:
     runs-on: ubuntu-latest
     steps:
+    - name: 檢查今天（台灣時間）是否已經成功跑過
+      id: check
+      if: github.event_name == 'schedule'
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        START=$(date -u -d "$(TZ=Asia/Taipei date +%F) 00:00 +0800" +%Y-%m-%dT%H:%M:%SZ)
+        DONE=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow "${{ github.workflow }}" --limit 100 --json conclusion,createdAt --jq "[.[] | select(.conclusion==\"success\" and .createdAt >= \"$START\")] | length")
+        echo "台灣今天已成功執行次數：$DONE"
+        if [ "$DONE" -gt 0 ]; then
+          echo "skip=true" >> "$GITHUB_OUTPUT"
+          echo "今天已經跑過了，這次略過"
+        fi
+
     - name: 下載程式碼
+      if: steps.check.outputs.skip != 'true'
       uses: actions/checkout@v4
+
     - name: 設定 Python 環境
+      if: steps.check.outputs.skip != 'true'
       uses: actions/setup-python@v5
       with:
         python-version: '3.10'
         cache: 'pip'
+
     - name: 安裝所需套件
+      if: steps.check.outputs.skip != 'true'
       run: pip install -r requirements.txt
+
     - name: 執行爬蟲主程式
+      if: steps.check.outputs.skip != 'true'
       env:
         GCP_CREDENTIALS: ${{ secrets.GCP_CREDENTIALS }}
       run: python main.py
