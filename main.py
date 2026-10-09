@@ -111,6 +111,10 @@ def extract_article_content(art_soup, source_url):
             if not container: container = art_soup.find('article')
         elif 'estate.ltn.com.tw' in source_url:
             container = art_soup.find(class_=re.compile(r'article-body|articlebody'))
+        elif 'cna.com.tw' in source_url:
+            container = art_soup.find(class_=re.compile(r'paragraph|centralContent'))
+        elif 'ettoday.net' in source_url:
+            container = art_soup.find(class_=re.compile(r'^story$|e_content|part_area'))
 
         valid_texts = []
         if container:
@@ -283,6 +287,33 @@ def parse_ctee_live(path: str, channel_name: str) -> list:
     time.sleep(1)
     return news_list
 
+def parse_list_page(url: str, source_label: str, link_re: str, base: str, extra_ok=None) -> list:
+    """通用列表頁解析：抓出符合 link_re 的文章連結。被擋或失敗只略過，不影響其他來源。"""
+    news_list, seen = [], set()
+    print(f'📰 正在抓取 {source_label}...')
+    try:
+        status, text = fetch(url)
+        if status != 200:
+            print(f'   ⚠️ HTTP {status}{"（Cloudflare 驗證）" if is_cloudflare_block(status, text) else ""}，本頁略過')
+            return news_list
+        soup = BeautifulSoup(text, 'html.parser')
+        for a in soup.find_all('a', href=True):
+            href = a['href']
+            if not re.search(link_re, href):
+                continue
+            full_url = clean_url(href if href.startswith('http') else base + href)
+            title = a.get('title') or a.get_text(strip=True)
+            title = re.sub(r'\s+', ' ', title or '').strip()
+            if full_url in seen or len(title) <= 6:
+                continue
+            seen.add(full_url)
+            news_list.append({'來源網站': source_label, '新聞標題': title, '新聞連結': full_url})
+        print(f'   ✅ 取得 {len(news_list)} 則')
+    except Exception as e:
+        print(f'   ❌ {source_label} 解析失敗：{e}')
+    time.sleep(1)
+    return news_list
+
 def parse_udn_news(url: str, channel_name: str) -> list:
     news_list = []
     print(f'📰 正在抓取 經濟日報 ({channel_name})...')
@@ -321,6 +352,13 @@ all_raw_news.extend(parse_ctee_news('https://www.ctee.com.tw/policy', '要聞'))
 for _path, _name in [('policy', '即時要聞'), ('finance', '即時金融'), ('industry', '即時產業'),
                      ('stock', '即時證券'), ('p-tax', '即時稅法'), ('house', '即時房市')]:
     all_raw_news.extend(parse_ctee_live(_path, _name))
+# 中央社產經、ETtoday 房產雲（2026-10 新增）
+all_raw_news.extend(parse_list_page('https://www.cna.com.tw/list/aie.aspx', '中央社 - 產經',
+                                    r'/news/\w+/\d{12}\.aspx', 'https://www.cna.com.tw'))
+all_raw_news.extend(parse_list_page('https://house.ettoday.net/latestnews.php', 'ETtoday房產雲 - 最新',
+                                    r'(?:house\.ettoday\.net)?/news/\d{6,8}(?:\?|$)', 'https://house.ettoday.net'))
+all_raw_news.extend(parse_list_page('https://house.ettoday.net/', 'ETtoday房產雲 - 首頁',
+                                    r'(?:house\.ettoday\.net)?/news/\d{6,8}(?:\?|$)', 'https://house.ettoday.net'))
 all_raw_news.extend(parse_udn_news('https://money.udn.com/money/cate/5593', '房產焦點'))
 all_raw_news.extend(parse_udn_news('https://money.udn.com/money/cate/5591', '產業'))
 
