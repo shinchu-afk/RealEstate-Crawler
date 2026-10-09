@@ -4,6 +4,11 @@ on:
     # UTC 00:00~00:55 每5分鐘一次 = 台灣時間 08:00~08:55（共一個小時、12次）
     - cron: '*/5 0 * * *'
   workflow_dispatch:
+    inputs:
+      skip_if_done:
+        description: '今天已成功跑過就略過（cron-job.org 會帶 true；手動執行請維持 false）'
+        required: false
+        default: 'false'
 
 permissions:
   actions: read
@@ -19,7 +24,7 @@ jobs:
     steps:
     - name: 檢查今天（台灣時間）是否已經成功跑過
       id: check
-      if: github.event_name == 'schedule'
+      if: github.event_name == 'schedule' || inputs.skip_if_done == 'true'
       env:
         GH_TOKEN: ${{ github.token }}
       run: |
