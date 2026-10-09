@@ -338,29 +338,7 @@ df_filtered = df_filtered[keep_mask].copy()
 print('   保留後各來源筆數：')
 print(df_filtered['來源網站'].value_counts().to_string())
 
-# ---- 情報篩選層：標上 大類／子主題／次要子主題／等級（建議收、備選）----
-df_filtered = df_filtered.copy()
-df_filtered['大類'] = ''
-df_filtered['子主題'] = ''
-df_filtered['次要子主題'] = ''
-df_filtered['等級'] = ''
-df_filtered['_day'] = df_filtered['發布日期'].astype(str).str[:10]
-for day, grp in df_filtered.groupby('_day'):
-    items = [(r['新聞標題'], str(r['新聞內文']), idx) for idx, r in grp.iterrows()]
-    picked, backup = pick_daily(items)
-    for label, lst in (('建議收', picked), ('備選', backup)):
-        for it, _r in lst:
-            df_filtered.at[it[2], '等級'] = label
-for idx, r in df_filtered.iterrows():
-    c = classify(str(r['新聞標題']), str(r['新聞內文']))
-    df_filtered.at[idx, '大類'] = c['bucket']
-    df_filtered.at[idx, '子主題'] = c['topic']
-    df_filtered.at[idx, '次要子主題'] = c['topic2'] or ''
-n_pick = (df_filtered['等級'] == '建議收').sum(); n_bk = (df_filtered['等級'] == '備選').sum()
-print(f'🧭 情報篩選層：建議收 {n_pick} 則｜備選 {n_bk} 則')
-
-df_filtered = df_filtered[['發布日期', '來源網站', '新聞標題', '新聞內文', '新聞連結',
-                           '大類', '子主題', '次要子主題', '等級']]
+df_filtered = df_filtered[['發布日期', '來源網站', '新聞標題', '新聞內文', '新聞連結']]
 
 # ==========================================
 # 8. 讀取試算表舊資料、合併去重、寫回
@@ -378,6 +356,9 @@ else:
 
 df_combined = pd.concat([df_filtered, df_old], ignore_index=True)
 _cols = ['發布日期', '來源網站', '新聞標題', '新聞內文', '新聞連結', '大類', '子主題', '次要子主題', '等級']
+for _c in _cols:
+    if _c not in df_combined.columns:
+        df_combined[_c] = ''
 df_combined = df_combined[_cols + [c for c in df_combined.columns if c not in _cols]]
 df_combined.drop_duplicates(subset=['新聞連結'], keep='first', inplace=True)
 
@@ -389,6 +370,34 @@ if '發布日期' in df_combined.columns:
         df_combined = df_combined[df_combined['發布日期'].astype(str) >= cutoff]
         print(f'🧹 只保留 {KEEP_DAYS} 天內資料：{before} → {len(df_combined)} 筆')
 
+# ---- 情報篩選層：標上 大類／子主題／次要子主題／等級（建議收、備選）----
+# 對「還沒標過」的舊資料，以及最近 3 天的資料（讓當天分批抓到的新聞一起重排），重新標記
+def label_rows(df):
+    for c in ['大類', '子主題', '次要子主題', '等級']:
+        if c not in df.columns:
+            df[c] = ''
+    df['_day'] = df['發布日期'].astype(str).str[:10]
+    recent = (pd.Timestamp.now() - pd.Timedelta(days=2)).strftime('%Y-%m-%d')
+    todo = (df['大類'].astype(str) == '') | (df['_day'] >= recent)
+    sub = df[todo]
+    for day, grp in sub.groupby('_day'):
+        items = [(str(r['新聞標題']), str(r['新聞內文']), idx) for idx, r in grp.iterrows()]
+        picked, backup = pick_daily(items)
+        for idx in grp.index:
+            df.at[idx, '等級'] = ''
+        for label, lst in (('建議收', picked), ('備選', backup)):
+            for it, _r in lst:
+                df.at[it[2], '等級'] = label
+    for idx, r in sub.iterrows():
+        c = classify(str(r['新聞標題']), str(r['新聞內文']))
+        df.at[idx, '大類'] = c['bucket']
+        df.at[idx, '子主題'] = c['topic']
+        df.at[idx, '次要子主題'] = c['topic2'] or ''
+    print(f"🧭 情報篩選層：重新標記 {len(sub)} 筆｜建議收 {(df['等級']=='建議收').sum()}｜備選 {(df['等級']=='備選').sum()}")
+    return df.drop(columns=['_day'])
+
+df_combined = df_combined.reset_index(drop=True)
+df_combined = label_rows(df_combined)
 print(f'☁️ 準備將 {len(df_combined)} 筆資料同步覆蓋至 Google 試算表...')
 worksheet.clear()
 df_combined = df_combined.fillna('')
