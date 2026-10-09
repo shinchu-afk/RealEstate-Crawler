@@ -395,71 +395,85 @@ if df_raw.empty:
 df_raw.drop_duplicates(subset=['新聞連結'], keep='first', inplace=True)
 df_raw.reset_index(drop=True, inplace=True)
 
-df_filtered = df_raw.copy()
-print(f'📥 列表共 {len(df_filtered)} 筆（去重後），開始抓內文...')
-print(df_filtered['來源網站'].value_counts().to_string())
+# ---- 先讀試算表：已經有內文的新聞不再重抓（大幅縮短執行時間）----
+print('☁️ 正在讀取 Google 試算表現有資料...')
+worksheet = gc.open_by_url(SHEET_URL).get_worksheet_by_id(WORKSHEET_GID)
+existing_data = worksheet.get_all_values()
+known_urls = set()
+if existing_data and '新聞連結' in existing_data[0] and '新聞內文' in existing_data[0]:
+    _ci, _bi = existing_data[0].index('新聞連結'), existing_data[0].index('新聞內文')
+    for _row in existing_data[1:]:
+        if len(_row) > max(_ci, _bi) and len(_row[_bi]) >= 20:
+            known_urls.add(str(_row[_ci]).split('?')[0])
+_before = len(df_raw)
+df_filtered = df_raw[~df_raw['新聞連結'].isin(known_urls)].copy()
+print(f'📥 列表共 {_before} 筆（去重後），其中 {_before - len(df_filtered)} 筆試算表已有內文、略過；需新抓內文 {len(df_filtered)} 筆')
+if len(df_filtered):
+    print(df_filtered['來源網站'].value_counts().to_string())
 
-# ==========================================
-# 6. 抓內文
-# ==========================================
-pub_dates, news_contents = [], []
-for idx, row in df_filtered.iterrows():
-    pub_date = time.strftime('%Y-%m-%d %H:%M')
-    content = ""
-    for attempt in range(2):
-        try:
-            status, text = fetch(row['新聞連結'], timeout=10)
-            if status == 200:
-                art_soup = BeautifulSoup(text, 'html.parser')
-                pub_date = extract_real_date(art_soup)
-                content = extract_article_content(art_soup, row['新聞連結'])
-                content = clean_body(content)
-                if len(content) >= 20: break
-        except Exception:
-            pass
-        time.sleep(1.5)
-    pub_dates.append(pub_date)
-    news_contents.append(content)
-    time.sleep(0.3)
 
-df_filtered['發布日期'] = pub_dates
-df_filtered['新聞內文'] = news_contents
+if not df_filtered.empty:
+    # ==========================================
+    # 6. 抓內文
+    # ==========================================
+    pub_dates, news_contents = [], []
+    for idx, row in df_filtered.iterrows():
+        pub_date = time.strftime('%Y-%m-%d %H:%M')
+        content = ""
+        for attempt in range(2):
+            try:
+                status, text = fetch(row['新聞連結'], timeout=10)
+                if status == 200:
+                    art_soup = BeautifulSoup(text, 'html.parser')
+                    pub_date = extract_real_date(art_soup)
+                    content = extract_article_content(art_soup, row['新聞連結'])
+                    content = clean_body(content)
+                    if len(content) >= 20: break
+            except Exception:
+                pass
+            time.sleep(1.5)
+        pub_dates.append(pub_date)
+        news_contents.append(content)
+        time.sleep(0.3)
 
-# ==========================================
-# 7. 依「標題＋內文」篩選
-# ==========================================
-include_title_pattern = '|'.join(map(re.escape, INCLUDE_KEYWORDS))
+    df_filtered['發布日期'] = pub_dates
+    df_filtered['新聞內文'] = news_contents
 
-def count_hits(text: str) -> int:
-    return sum(1 for kw in INCLUDE_KEYWORDS if kw in text)
+    # ==========================================
+    # 7. 依「標題＋內文」篩選
+    # ==========================================
+    include_title_pattern = '|'.join(map(re.escape, INCLUDE_KEYWORDS))
 
-title_hit   = df_filtered['新聞標題'].str.contains(include_title_pattern, regex=True, na=False)
-content_hit = df_filtered['新聞內文'].apply(lambda t: count_hits(str(t)) >= MIN_CONTENT_HITS)
-no_content  = df_filtered['新聞內文'].str.len().fillna(0) < 20
-title_bad   = df_filtered['新聞標題'].str.contains(EXCLUDE_TITLE, regex=True, na=False)
+    def count_hits(text: str) -> int:
+        return sum(1 for kw in INCLUDE_KEYWORDS if kw in text)
 
-# 情報篩選層：每則新聞先用 news_filter 評分；原本關鍵字沒命中、但評分達「必收/次要」的也保留（避免漏挑）
-cls_results = [classify(str(t), str(b)) for t, b in zip(df_filtered['新聞標題'], df_filtered['新聞內文'])]
-tier_ok = pd.Series([r['tier'] != '排除' for r in cls_results], index=df_filtered.index)
+    title_hit   = df_filtered['新聞標題'].str.contains(include_title_pattern, regex=True, na=False)
+    content_hit = df_filtered['新聞內文'].apply(lambda t: count_hits(str(t)) >= MIN_CONTENT_HITS)
+    no_content  = df_filtered['新聞內文'].str.len().fillna(0) < 20
+    title_bad   = df_filtered['新聞標題'].str.contains(EXCLUDE_TITLE, regex=True, na=False)
 
-keep_mask = (title_hit | content_hit | no_content | tier_ok) & ~title_bad
+    # 情報篩選層：每則新聞先用 news_filter 評分；原本關鍵字沒命中、但評分達「必收/次要」的也保留（避免漏挑）
+    cls_results = [classify(str(t), str(b)) for t, b in zip(df_filtered['新聞標題'], df_filtered['新聞內文'])]
+    tier_ok = pd.Series([r['tier'] != '排除' for r in cls_results], index=df_filtered.index)
 
-print(f'🎯 內文篩選：{len(df_filtered)} 筆 → 保留 {keep_mask.sum()} 筆')
-print(f'   標題命中 {title_hit.sum()}｜內文命中 {content_hit.sum()}｜'
-      f'內文空白保留 {(no_content & ~title_hit & ~content_hit).sum()}｜排除 {title_bad.sum()}')
+    keep_mask = (title_hit | content_hit | no_content | tier_ok) & ~title_bad
 
-df_filtered = df_filtered[keep_mask].copy()
-print('   保留後各來源筆數：')
-print(df_filtered['來源網站'].value_counts().to_string())
+    print(f'🎯 內文篩選：{len(df_filtered)} 筆 → 保留 {keep_mask.sum()} 筆')
+    print(f'   標題命中 {title_hit.sum()}｜內文命中 {content_hit.sum()}｜'
+          f'內文空白保留 {(no_content & ~title_hit & ~content_hit).sum()}｜排除 {title_bad.sum()}')
 
-df_filtered = df_filtered[['發布日期', '來源網站', '新聞標題', '新聞內文', '新聞連結']]
+    df_filtered = df_filtered[keep_mask].copy()
+    print('   保留後各來源筆數：')
+    print(df_filtered['來源網站'].value_counts().to_string())
+
+    df_filtered = df_filtered[['發布日期', '來源網站', '新聞標題', '新聞內文', '新聞連結']]
+
+else:
+    df_filtered = pd.DataFrame(columns=['發布日期', '來源網站', '新聞標題', '新聞內文', '新聞連結'])
 
 # ==========================================
 # 8. 讀取試算表舊資料、合併去重、寫回
 # ==========================================
-print('☁️ 正在讀取 Google 試算表現有資料以進行合併去重...')
-worksheet = gc.open_by_url(SHEET_URL).get_worksheet_by_id(WORKSHEET_GID)
-existing_data = worksheet.get_all_values()
 
 if existing_data:
     df_old = pd.DataFrame(existing_data[1:], columns=existing_data[0])
