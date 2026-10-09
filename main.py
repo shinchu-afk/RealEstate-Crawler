@@ -1,368 +1,128 @@
-import os
-import json
+# -*- coding: utf-8 -*-
+"""
+新聞篩選規則（由 2026/01~09 人工日報 1,870 則挑選反推）
+輸入：標題（可加內文前段）
+輸出：分類（經濟與政府 / 交易與分析）、等級（必收 / 次要 / 排除）、分數、命中原因
+"""
 import re
-import time
-from bs4 import BeautifulSoup
-import gspread
-import pandas as pd
-import requests
+from difflib import SequenceMatcher
 
-# curl_cffi 為選用：有安裝就在被 Cloudflare 擋（403）時自動改用它重試
-try:
-    from curl_cffi import requests as cffi_requests
-    HAS_CFFI = True
-except ImportError:
-    HAS_CFFI = False
-
-# ==========================================
-# 0. 可調整參數
-# ==========================================
-# 內文篩選：關鍵字清單（偏商用不動產）
-INCLUDE_KEYWORDS = [
-    '廠房', '廠辦', '商辦', '辦公大樓', '商用不動產', '不動產', '土地', '地上權',
-    '工業區', '科學園區', '產業園區', '產專區', '重劃區', '都更', '危老',
-    '標售', '標租', '擴廠', '設廠', '壽險', '聯開', 'TOD', '物流', '倉儲',
-    '法拍', '建商', '推案', '實價登錄', '土建融', '建築融資', '北士科',
-]
-# 標題出現這些字就不收
-EXCLUDE_TITLE = r'(?:驗屋|裝潢|家具|風水|格局|開箱|凶宅|民俗)'
-# 內文至少命中幾個「不同」關鍵字才收（標題命中任一個就直接收）
-MIN_CONTENT_HITS = 2
-# 試算表只保留最近幾天的資料；0 = 全部保留
-KEEP_DAYS = 0
-
-# ==========================================
-# 1. 安全讀取金鑰並登入 Google Sheets
-# ==========================================
-print("🔑 正在讀取 GitHub Secrets 中的金鑰...")
-gcp_credentials_json = os.environ.get('GCP_CREDENTIALS')
-if not gcp_credentials_json:
-    raise ValueError("找不到 GCP_CREDENTIALS 環境變數！請確認 GitHub Secrets 設定。")
-
-creds_dict = json.loads(gcp_credentials_json)
-gc = gspread.service_account_from_dict(creds_dict)
-print("✅ 機器人授權成功！")
-print(f"   curl_cffi 備援：{'已啟用' if HAS_CFFI else '未安裝（僅使用 requests）'}")
-
-SHEET_URL = 'https://docs.google.com/spreadsheets/d/1Z8c0DNR2e1_YLraxnvzpEiPkOxjMbuUjI8OPQF8u9dA/edit'
-WORKSHEET_GID = 657062464
-
-HEADERS = {
-    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-    'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
-    'Accept-Language': 'zh-TW,zh;q=0.8,en-US;q=0.5,en;q=0.3',
+# 正向類別：(正規式, 權重, 傾向的大類)
+POS_RULES = {
+    "官方統計與總經": (r"出口|外銷訂單|景氣燈號|景氣對策|經濟成長|GDP|CPI|通膨|PMI|製造業|工業生產|失業|薪資|產值|主計總處|經濟部|經部|國發會|台經院|中經院|央行|利率|升息|降息|信用管制|關稅|匯率|營建|營造|進口|貿易|加薪|退休基金|三大基金|CCI|競爭力|稅收|油價|台股|大盤|台美|矽盛|投資美國|美國布局|科學園區營收|科學園區.{0,6}營業額", 1.5, "經濟與政府"),
+    "政策法規稅制": (r"修法|草案|條例|法案|房地合一|土增稅|地價稅|房屋稅|遺產稅|贈與稅|契稅|租金補貼|社宅|包租|租賃|信託|行政院|政院|內政部|財政部|財部|國土|都計|都市計畫|審議|拍板|上路|新制|金管會|碳費|補助|稅|遺產|繼承|贈與|特留分|罰鍰", 1.5, "經濟與政府"),
+    "土地廠房與產業地產": (r"工業地|產業地產|廠辦|廠房|辦公|商辦|產業園區|科學園區|科學工業園區|園區|用地|土地|地上權|標售|標租|都更|都市更新|危老|公辦|招商|招標|BOT|促參|重劃|容積|土方|基地|萬坪|商場|百貨|飯店|旅館|物流|倉儲|倉庫|資料中心|IDC|總部|大樓|店面|租金|賣場|超市|家樂福|全聯|酒店|旅館|新廠|建廠|擴廠|設廠|關廠|賣.{0,3}廠|廠.{0,3}賣|關閉|熄燈|產能", 1.5, "交易與分析"),
+    "公司取得處分資產": (r"處分|取得|購置|買進|賣地|售地|資產|投資.{0,6}億|斥資|砸.{0,6}億|億元買|億購|合建|公告|掃進|收購|入主|易主", 1.5, "交易與分析"),
+    "買賣移轉與交易統計": (r"買賣移轉|移轉棟數|棟數|交易量|交易金額|成交量|實價登錄|建物|使照|開工|推案量|推案|預售|待售|庫存|逾放|房貸餘額|新青安|青安|房價指數|房價年|不動產交易|房市|房價|空屋|賞屋|揭露量|檔期|代銷|成交戶數|去化|解約", 1.0, "交易與分析"),
+    "大額與紀錄事件": (r"地王|豪宅|陶朱隱園|傑仕堡|每坪.{0,8}[萬億]|天價|最貴|創高|創新高|史上|百億|千億|兆", 1.0, "交易與分析"),
+    "政府主體": (r"行政院|政院|卓揆|卓榮泰|部會|財部|內政部|經部|經濟部|國發會|央行|金管會|主計總處|市府|縣府|住都中心|國產署|國土署|立法院|總統|賴清德|環境部|環部|勞動部|衛福部|交通部|教育部|法務部", 0.5, "經濟與政府"),
+    "重大公共建設": (r"捷運|高鐵|輕軌|機場|航空城|港區|鐵路|道路|橋|通車|動工|動土|竣工|完工|啟用|開幕", 1.0, "交易與分析"),
+    "AI帶動不動產": (r"輝達|NVIDIA|台積電.{0,10}(設廠|擴|廠|進駐|園區|用地|招商|供應鏈)|AI.{0,8}(廠|園區|算力|資料中心|用地|辦公|擴廠|擴產|設廠|進駐|外溢|租)|算力|擴廠|設廠|進駐|擴產|晶圓廠|台鏈|供應鏈|台廠|台積電|半導體聚落|大遷移", 1.0, "交易與分析"),
+    "金融與放款": (r"放款|房貸|國銀|壽險|保險|金控|金管會|不動產放款|融資|REIT|不動產投資信託|銀行", 1.0, "經濟與政府"),
 }
+# 負向類別：降分（不是一律刪除）
+NEG_RULES = {
+    "標題殺人/懶人包": (r"專家揭|專家曝|專家點|為何|什麼|怎麼|這招|這一?群|這區|這款|必看|必知|懶人包|秒懂|別再|嚇", -1.2),
+    "住宅導購與個別社區": (r"買房|換屋|購屋|看屋|選屋|首購|小宅|大坪數|字頭|坪數|社區|生活圈|店長|店主任|法拍|拍賣", -1.2),
+    "純科技/個股消息": (r"AI伺服器|伺服器|晶片|機器人|鴻海|聯發科|蘋果|iPhone|AirPods|手機|筆電|記憶體|資安|營收|法說|財報|EPS|股價|目標價|外資|法人", -1.2),
+}
+_POS = {k: (re.compile(p, re.I), w, b) for k, (p, w, b) in POS_RULES.items()}
+_NEG = {k: (re.compile(p, re.I), w) for k, (p, w) in NEG_RULES.items()}
+# 子主題（依 Morning 的歸類）：
+#  經濟趨勢   官方統計與總經（出口、景氣燈號、GDP、CPI、PMI、製造業…）
+#  政府政策   政府做的「法規調整、央行利率、信用管制、稅制、補貼」
+#  政府建設   政府「蓋東西」：公辦都更、招商標售、捷運動工、新規劃重劃區與工業區
+#  不動產交易 房市買賣移轉、成交量、推案、預售、房價
+#  民間投資   企業與建商的取得處分資產、設廠擴廠、購地、大額交易
+TOPIC_RULES = {
+    "政府政策": (r"央行|利率|升息|降息|信用管制|選擇性信用|修法|法規|條例|草案|法案|房地合一|土增稅|地價稅|房屋稅|契稅|遺產稅|贈與稅|稅制|新制|上路|新青安|青安|補助|租金補貼|拍板|金管會|行政命令|函釋|限貸|貸款成數|稅單|課稅|繳稅|收稅|稅負|稅|罰鍰|裁罰", 1.5),
+    "政府建設": (r"公辦|招商|招標|標售|標租|地上權|促參|BOT|捷運|高鐵|輕軌|重劃|區段徵收|國有地|住都中心|國產署|公共建設|動工|動土|通車|新市鎮|產業園區|工業區|科學園區|都計|都市計畫|機場|航空城|聯開|都更|都市更新|危老|社宅", 1.5),
+    "經濟趨勢": (r"出口|外銷訂單|景氣燈號|景氣對策|經濟成長|GDP|CPI|通膨|PMI|製造業|工業生產|失業|薪資|產值|主計總處|台經院|中經院|關稅|匯率|貿易|進口|CCI|競爭力|稅收|油價|台股|大盤|退休基金|三大基金|國發會|預測|景氣|金控|壽險|國銀|銀行|獲利", 1.5),
+    "不動產交易": (r"買賣移轉|移轉棟數|棟數|交易量|交易金額|成交量|成交戶數|實價登錄|推案|預售|待售|庫存|房價|房市|空屋|賞屋|去化|解約|揭露量|檔期|代銷|使照|開工|逾放|房貸餘額|買氣|建商|行情|漲幅|跌幅|總價|單價|每坪", 1.0),
+    "民間投資": (r"處分|取得|購置|買進|賣地|售地|斥資|砸.{0,6}億|億元買|合建|收購|入主|易主|新廠|建廠|擴廠|設廠|關廠|賣.{0,3}廠|廠.{0,3}賣|廠房|廠辦|商辦|辦公|商場|百貨|飯店|酒店|旅館|地王|豪宅|增資|投資|輝達|晶圓廠|台鏈|供應鏈|資料中心|AI基建|算力|擴產|產能|工業用地|科技廠|進駐|搶進", 1.0),
+}
+_TOPIC = {k: (re.compile(p, re.I), w) for k, (p, w) in TOPIC_RULES.items()}
+TOPIC_PRIORITY = ["政府政策", "政府建設", "經濟趨勢", "不動產交易", "民間投資"]
+BUCKET_OF_TOPIC = {"政府政策": "經濟與政府", "政府建設": "經濟與政府", "經濟趨勢": "經濟與政府",
+                   "不動產交易": "交易與分析", "民間投資": "交易與分析"}
 
-# ==========================================
-# 2. 共用抓取函式
-# ==========================================
-PAGE_CACHE = {}   # 成功抓過的頁面暫存，避免同一篇文章抓兩次
+# 跨分類時看「重點是誰做了這件事」：
+#  重點是政府招商、招標、標售 → 政府建設；重點是某公司（壽險、建設、集團…）得標、買下、斥資 → 民間投資
+_COMPANY = re.compile(r"人壽|壽險|產險|金控|銀行|建設|建經|集團|實業|電子|科技|工業|企業|開發|投信|營造|營建|置產|國泰|富邦|新光|南山|凱基|台灣大|遠雄|華固|潤泰|寶佳|宏盛|興富發|長榮|統一|台積電|大立光|廣達|緯創|子公司|公司")
+_ACTION = re.compile(r"得標|標下|拿下|奪標|搶下|取得|砸|斥資|買下|掃進|入主|簽約|承租|購置|搶標|獲選|最優申請人|聯盟|布局|插旗|卡位")
+_WIN = re.compile(r"得標|標下|拿下|奪標|搶下|奪得|最優申請人|獲選")   # 有人得標，代表重點是民間那一方
+_GOV_SUBJ = re.compile(r"市府|縣府|政院|行政院|財部|財政部|內政部|住都中心|國產署|國土署|交通部|經濟部|經部|科學園區管理局|管理局|工務局|捷運局|地政局|市政府")
+_GOV_ACT = re.compile(r"招商|招標|標售|標租|公告|釋出|啟動|辦理|開標|審議|核定|動工|動土|通車|規劃|劃定|公開")
 
-def fetch(url: str, timeout: int = 12):
-    """先用 requests；遇到 403 且有 curl_cffi 時，改用模擬瀏覽器重試。回傳 (status_code, text)"""
-    if url in PAGE_CACHE:
-        return 200, PAGE_CACHE[url]
-    res = requests.get(url, headers=HEADERS, timeout=timeout)
-    res.encoding = 'utf-8'
-    status, text = res.status_code, res.text
-    if status == 403 and HAS_CFFI:
-        try:
-            res2 = cffi_requests.get(url, impersonate='chrome', timeout=timeout)
-            res2.encoding = 'utf-8'
-            status, text = res2.status_code, res2.text
-        except Exception:
-            pass
-    if status == 200:
-        PAGE_CACHE[url] = text
-    return status, text
+def _cross(title, topic):
+    """回傳 (主要子主題, 次要子主題或空字串)"""
+    company_did = bool(_COMPANY.search(title) and _ACTION.search(title)) or bool(_WIN.search(title))
+    gov_did = bool(_GOV_ACT.search(title) and (_GOV_SUBJ.search(title) or topic == "政府建設"))
+    if company_did and topic in ("政府建設", "不動產交易", "其他", "民間投資"):
+        return "民間投資", ("政府建設" if gov_did else "")
+    if gov_did and not company_did and topic in ("民間投資", "不動產交易", "其他"):
+        return "政府建設", ""
+    return topic, ("民間投資" if (topic == "政府建設" and company_did) else "")
 
-def is_cloudflare_block(status: int, text: str) -> bool:
-    return status == 403 and 'Just a moment' in text[:500]
+def _topic(title):
+    sc = {}
+    for k, (r, w) in _TOPIC.items():
+        n = len(r.findall(title))
+        if n:
+            sc[k] = w * (1 + 0.25 * (n - 1))
+    if not sc:
+        return "其他"
+    best = max(sc.values())
+    for k in TOPIC_PRIORITY:          # 同分時依優先順序
+        if sc.get(k, -1) == best:
+            return k
+STRONG = {"官方統計與總經", "政策法規稅制", "土地廠房與產業地產", "公司取得處分資產"}
 
-def clean_url(url: str) -> str:
-    return url.split('?')[0]
+def classify(title, body=""):
+    pos = {k: w for k, (r, w, b) in _POS.items() if r.search(title)}
+    neg = {k: w for k, (r, w) in _NEG.items() if r.search(title)}
+    score = sum(pos.values())
+    if len(pos) >= 2:
+        score += 0.5            # 同時命中多類，通常是重點新聞
+    # 有強正向類別時，負向只扣一半（避免誤傷商用/工業新聞）
+    neg_total = sum(neg.values())
+    score += neg_total * (0.5 if set(pos) & STRONG else 1.0)
+    # 大類判斷：各類別權重按傾向加總
+    bucket_score = {"經濟與政府": 0.0, "交易與分析": 0.0}
+    for k, w in pos.items():
+        bucket_score[_POS[k][2]] += w
+    bucket = "經濟與政府" if bucket_score["經濟與政府"] > bucket_score["交易與分析"] else "交易與分析"
+    topic, topic2 = _cross(title, _topic(title))
+    bucket = BUCKET_OF_TOPIC.get(topic, bucket)   # 大類由子主題決定；其他沿用關鍵字判斷
+    tier = "必收" if score >= 2.0 else ("次要" if score >= 1.0 else "排除")
+    return {"bucket": bucket, "topic": topic, "topic2": topic2, "tier": tier, "score": round(score, 2),
+            "pos": list(pos), "neg": list(neg)}
 
-# ==========================================
-# 3. 內容萃取器
-# ==========================================
-def extract_real_date(art_soup):
-    meta_time = art_soup.find('meta', attrs={'property': 'article:published_time'})
-    if meta_time and meta_time.get('content'):
-        match = re.search(r'\d{4}-\d{2}-\d{2}[T\s]\d{2}:\d{2}', meta_time['content'])
-        if match: return match.group(0).replace('T', ' ')
-    meta_time_2 = art_soup.find('meta', attrs={'name': 'pubdate'})
-    if meta_time_2 and meta_time_2.get('content'):
-        match = re.search(r'\d{4}-\d{2}-\d{2}[T\s]\d{2}:\d{2}', meta_time_2['content'])
-        if match: return match.group(0).replace('T', ' ')
-    title_tag = art_soup.find('title')
-    if title_tag:
-        match = re.search(r'\d{4}[-/]\d{2}[-/]\d{2}\s+\d{2}:\d{2}', title_tag.get_text())
-        if match: return match.group(0).replace('/', '-')
-    return time.strftime('%Y-%m-%d %H:%M')
+# 每天名額：兩大類各自最多 15 則（比人工日報的實際量多留空間，避免漏挑）（人工日報統計：政府政策平均 4.3、最多 9；市場動態平均 6.3、最多 14）
+QUOTA = {"經濟與政府": 15, "交易與分析": 15}
+DAILY_TOTAL = 24   # 每天「建議收 + 備選」合計上限；9 月實測平均約 20 則/天（日報人工只挑約 10~11 則，多的是容受空間）
 
-def extract_article_content(art_soup, source_url):
-    content = ""
-    try:
-        container = None
-        if 'ctee.com.tw' in source_url:
-            container = art_soup.find(class_=re.compile(r'article-body|article-content|entry-content|news-content|post-content'))
-            if not container: container = art_soup.find('article')
-        elif 'estate.ltn.com.tw' in source_url:
-            container = art_soup.find(class_=re.compile(r'article-body|articlebody'))
-
-        valid_texts = []
-        if container:
-            for p in container.find_all(['p', 'h3', 'h4']):
-                text = p.get_text(strip=True)
-                if len(text) > 8 and '延伸閱讀' not in text and '責任編輯' not in text:
-                    valid_texts.append(text)
-            if not valid_texts:
-                for text in container.stripped_strings:
-                    if len(text) > 15 and '延伸閱讀' not in text and '責任編輯' not in text:
-                        valid_texts.append(text)
-            unique_texts = []
-            for t in valid_texts:
-                if t not in unique_texts: unique_texts.append(t)
-            content = '\n'.join(unique_texts)
-
-        if len(content) < 50:
-            valid_texts = []
-            for p in art_soup.find_all('p'):
-                text = p.get_text(strip=True)
-                if len(text) > 25 and '延伸閱讀' not in text and '版權所有' not in text and '點我看' not in text and '訂戶專屬' not in text:
-                    if text not in valid_texts: valid_texts.append(text)
-            content = '\n'.join(valid_texts)
-            if len(content) < 50:
-                valid_texts = []
-                for div in art_soup.find_all('div'):
-                    if not div.find('div'):
-                        text = div.get_text(strip=True)
-                        if len(text) > 35 and '延伸閱讀' not in text and '版權所有' not in text:
-                            if text not in valid_texts: valid_texts.append(text)
-                content = '\n'.join(valid_texts)
-    except Exception:
-        pass
-    return content
-
-# ==========================================
-# 4. 列表解析器
-# ==========================================
-def parse_ltn_news() -> list:
-    news_list = []
-    url = 'https://estate.ltn.com.tw/news'
-    print('📰 正在抓取 自由地產天下...')
-    try:
-        status, text = fetch(url)
-        if status != 200:
-            print(f'   ⚠️ HTTP {status}{"（Cloudflare 驗證）" if is_cloudflare_block(status, text) else ""}，本頁略過')
-            return news_list
-        soup = BeautifulSoup(text, 'html.parser')
-        for a in soup.find_all('a', href=True):
-            href = a['href']
-            if '/article/' in href:
-                title = a.get('title') or a.get_text(strip=True)
-                if title and len(title) > 6:
-                    full_url = href if href.startswith('http') else f'https://estate.ltn.com.tw{href}'
-                    news_list.append({'來源網站': '自由地產天下',
-                                      '新聞標題': re.sub(r'〈more〉|\.\.\.|\t|\r|\n', '', title).strip(),
-                                      '新聞連結': clean_url(full_url)})
-        print(f'   ✅ 取得 {len(news_list)} 則')
-    except Exception as e:
-        print(f'   ❌ 自由地產解析失敗：{e}')
-    time.sleep(1)
-    return news_list
-
-def parse_ctee_news(url: str, channel_name: str, code_prefix: str = None) -> list:
-    """工商時報網頁列表；code_prefix 可指定分類碼（房市 = 4306）"""
-    news_list = []
-    print(f'📰 正在抓取 工商時報 ({channel_name})...')
-    try:
-        status, text = fetch(url)
-        if status != 200:
-            print(f'   ⚠️ HTTP {status}{"（Cloudflare 驗證）" if is_cloudflare_block(status, text) else ""}，本頁略過')
-            return news_list
-        soup = BeautifulSoup(text, 'html.parser')
-        for a in soup.find_all('a', href=True):
-            href = a['href']
-            if '/news/' not in href:
-                continue
-            if code_prefix and not re.search(rf'-{code_prefix}\d{{2}}(?:\?|$)', href):
-                continue
-            title = a.get('title') or a.get_text(strip=True)
-            if title and len(title) > 6:
-                full_url = href if href.startswith('http') else f'https://www.ctee.com.tw{href}'
-                news_list.append({'來源網站': f'工商時報 - {channel_name}',
-                                  '新聞標題': re.sub(r'\s+', ' ', title).strip(),
-                                  '新聞連結': clean_url(full_url)})
-        print(f'   ✅ 取得 {len(news_list)} 則')
-    except Exception as e:
-        print(f'   ❌ 工商時報解析失敗：{e}')
-    time.sleep(1)
-    return news_list
-
-def harvest_ctee_links(seed_urls: list, channel_name: str, code_prefix: str = '4306',
-                       max_seeds: int = 8) -> list:
-    """房市列表頁被 Cloudflare 擋，但文章頁沒有被擋：
-    進入已知的房市文章，從側欄／延伸閱讀收集其他同分類文章連結"""
-    news_list = []
-    seen = set(seed_urls)
-    seeds = seed_urls[:max_seeds]
-    print(f'📰 正在從 {len(seeds)} 篇工商房市文章收集延伸連結...')
-    for seed in seeds:
-        try:
-            status, text = fetch(seed, timeout=10)
-            if status != 200:
-                continue
-            soup = BeautifulSoup(text, 'html.parser')
-            for a in soup.find_all('a', href=True):
-                href = a['href']
-                if '/news/' not in href:
-                    continue
-                if not re.search(rf'-{code_prefix}\d{{2}}(?:\?|$)', href):
-                    continue
-                full_url = clean_url(href if href.startswith('http') else f'https://www.ctee.com.tw{href}')
-                if full_url in seen:
-                    continue
-                title = a.get('title') or a.get_text(strip=True)
-                if not title or len(title) <= 6:
-                    continue
-                seen.add(full_url)
-                news_list.append({'來源網站': f'工商時報 - {channel_name}',
-                                  '新聞標題': re.sub(r'\s+', ' ', title).strip(),
-                                  '新聞連結': full_url})
-        except Exception:
-            pass
-        time.sleep(0.5)
-    print(f'   ✅ 取得 {len(news_list)} 則')
-    return news_list
-
-def parse_udn_news(url: str, channel_name: str) -> list:
-    news_list = []
-    print(f'📰 正在抓取 經濟日報 ({channel_name})...')
-    try:
-        status, text = fetch(url)
-        if status != 200:
-            print(f'   ⚠️ HTTP {status}{"（Cloudflare 驗證）" if is_cloudflare_block(status, text) else ""}，本頁略過')
-            return news_list
-        soup = BeautifulSoup(text, 'html.parser')
-        for a in soup.find_all('a', href=True):
-            href = a['href']
-            if '/story/' in href:
-                title = a.get('title') or a.get_text(strip=True)
-                if title and len(title) > 6:
-                    full_url = href if href.startswith('http') else f'https://money.udn.com{href}'
-                    news_list.append({'來源網站': f'經濟日報 - {channel_name}',
-                                      '新聞標題': title.strip(),
-                                      '新聞連結': clean_url(full_url)})
-        print(f'   ✅ 取得 {len(news_list)} 則')
-    except Exception as e:
-        print(f'   ❌ 經濟日報解析失敗：{e}')
-    time.sleep(1)
-    return news_list
-
-# ==========================================
-# 5. 執行抓取
-# ==========================================
-all_raw_news = []
-all_raw_news.extend(parse_ltn_news())
-# 工商房市：/house 與 /livenews 列表頁被 Cloudflare 擋，改從首頁房市區塊＋文章頁側欄收集
-ctee_home_house = parse_ctee_news('https://www.ctee.com.tw/', '房市(首頁)', '4306')
-all_raw_news.extend(ctee_home_house)
-all_raw_news.extend(harvest_ctee_links([n['新聞連結'] for n in ctee_home_house], '房市(延伸)'))
-all_raw_news.extend(parse_ctee_news('https://www.ctee.com.tw/policy', '要聞'))
-all_raw_news.extend(parse_udn_news('https://money.udn.com/money/cate/5593', '房產焦點'))
-all_raw_news.extend(parse_udn_news('https://money.udn.com/money/cate/5591', '產業'))
-
-df_raw = pd.DataFrame(all_raw_news)
-if df_raw.empty:
-    print('⚠️ 未抓取到新資料。')
-    exit()
-
-df_raw.drop_duplicates(subset=['新聞連結'], keep='first', inplace=True)
-df_raw.reset_index(drop=True, inplace=True)
-
-df_filtered = df_raw.copy()
-print(f'📥 列表共 {len(df_filtered)} 筆（去重後），開始抓內文...')
-print(df_filtered['來源網站'].value_counts().to_string())
-
-# ==========================================
-# 6. 抓內文
-# ==========================================
-pub_dates, news_contents = [], []
-for idx, row in df_filtered.iterrows():
-    pub_date = time.strftime('%Y-%m-%d %H:%M')
-    content = ""
-    for attempt in range(2):
-        try:
-            status, text = fetch(row['新聞連結'], timeout=10)
-            if status == 200:
-                art_soup = BeautifulSoup(text, 'html.parser')
-                pub_date = extract_real_date(art_soup)
-                content = extract_article_content(art_soup, row['新聞連結'])
-                if len(content) >= 20: break
-        except Exception:
-            pass
-        time.sleep(1.5)
-    pub_dates.append(pub_date)
-    news_contents.append(content)
-    time.sleep(0.3)
-
-df_filtered['發布日期'] = pub_dates
-df_filtered['新聞內文'] = news_contents
-
-# ==========================================
-# 7. 依「標題＋內文」篩選
-# ==========================================
-include_title_pattern = '|'.join(map(re.escape, INCLUDE_KEYWORDS))
-
-def count_hits(text: str) -> int:
-    return sum(1 for kw in INCLUDE_KEYWORDS if kw in text)
-
-title_hit   = df_filtered['新聞標題'].str.contains(include_title_pattern, regex=True, na=False)
-content_hit = df_filtered['新聞內文'].apply(lambda t: count_hits(str(t)) >= MIN_CONTENT_HITS)
-no_content  = df_filtered['新聞內文'].str.len().fillna(0) < 20
-title_bad   = df_filtered['新聞標題'].str.contains(EXCLUDE_TITLE, regex=True, na=False)
-
-keep_mask = (title_hit | content_hit | no_content) & ~title_bad
-
-print(f'🎯 內文篩選：{len(df_filtered)} 筆 → 保留 {keep_mask.sum()} 筆')
-print(f'   標題命中 {title_hit.sum()}｜內文命中 {content_hit.sum()}｜'
-      f'內文空白保留 {(no_content & ~title_hit & ~content_hit).sum()}｜排除 {title_bad.sum()}')
-
-df_filtered = df_filtered[keep_mask].copy()
-print('   保留後各來源筆數：')
-print(df_filtered['來源網站'].value_counts().to_string())
-
-df_filtered = df_filtered[['發布日期', '來源網站', '新聞標題', '新聞內文', '新聞連結']]
-
-# ==========================================
-# 8. 讀取試算表舊資料、合併去重、寫回
-# ==========================================
-print('☁️ 正在讀取 Google 試算表現有資料以進行合併去重...')
-worksheet = gc.open_by_url(SHEET_URL).get_worksheet_by_id(WORKSHEET_GID)
-existing_data = worksheet.get_all_values()
-
-if existing_data:
-    df_old = pd.DataFrame(existing_data[1:], columns=existing_data[0])
-    if '新聞連結' in df_old.columns:
-        df_old['新聞連結'] = df_old['新聞連結'].apply(lambda x: str(x).split('?')[0])
-else:
-    df_old = pd.DataFrame()
-
-df_combined = pd.concat([df_filtered, df_old], ignore_index=True)
-df_combined.drop_duplicates(subset=['新聞連結'], keep='first', inplace=True)
-
-if '發布日期' in df_combined.columns:
-    df_combined.sort_values(by='發布日期', ascending=False, inplace=True)
-    if KEEP_DAYS > 0:
-        cutoff = (pd.Timestamp.now() - pd.Timedelta(days=KEEP_DAYS)).strftime('%Y-%m-%d')
-        before = len(df_combined)
-        df_combined = df_combined[df_combined['發布日期'].astype(str) >= cutoff]
-        print(f'🧹 只保留 {KEEP_DAYS} 天內資料：{before} → {len(df_combined)} 筆')
-
-print(f'☁️ 準備將 {len(df_combined)} 筆資料同步覆蓋至 Google 試算表...')
-worksheet.clear()
-df_combined = df_combined.fillna('')
-data_to_write = [df_combined.columns.values.tolist()] + df_combined.values.tolist()
-worksheet.update(data_to_write)
-print('🎉 成功！試算表已完成自動更新。')
+def pick_daily(items, quota=QUOTA, total=DAILY_TOTAL):
+    """items: 同一天的 [(title, body, ...)]
+    回傳 (建議收, 備選)：
+      建議收 = 必收/次要，兩大類各自不超過 quota，同事件只留分數最高一則
+      備選   = 其餘新聞中分數最高者，補到每天合計 total 則（含原本判為「排除」但分數較高的）
+    """
+    scored = []
+    for it in items:
+        r = classify(it[0], it[1] if len(it) > 1 else "")
+        scored.append((r["score"], it, r))
+    scored.sort(key=lambda x: -x[0])
+    picked, rest, cnt = [], [], {k: 0 for k in quota}
+    seen = []
+    for s, it, r in scored:
+        key = re.sub(r"[\W_]", "", it[0])
+        if any(SequenceMatcher(None, key, k).ratio() >= 0.55 for k in seen):
+            continue                          # 同一事件不同標題
+        seen.append(key)
+        if r["tier"] != "排除" and cnt[r["bucket"]] < quota[r["bucket"]]:
+            cnt[r["bucket"]] += 1; picked.append((it, r))
+        else:
+            rest.append((it, r))
+    backup = rest[:max(0, total - len(picked))]
+    return picked, backup
