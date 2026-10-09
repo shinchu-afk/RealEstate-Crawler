@@ -6,6 +6,7 @@ from bs4 import BeautifulSoup
 import gspread
 import pandas as pd
 import requests
+from news_filter import classify, pick_daily
 
 # curl_cffi 為選用：有安裝就在被 Cloudflare 擋（403）時自動改用它重試
 try:
@@ -323,7 +324,11 @@ content_hit = df_filtered['新聞內文'].apply(lambda t: count_hits(str(t)) >= 
 no_content  = df_filtered['新聞內文'].str.len().fillna(0) < 20
 title_bad   = df_filtered['新聞標題'].str.contains(EXCLUDE_TITLE, regex=True, na=False)
 
-keep_mask = (title_hit | content_hit | no_content) & ~title_bad
+# 情報篩選層：每則新聞先用 news_filter 評分；原本關鍵字沒命中、但評分達「必收/次要」的也保留（避免漏挑）
+cls_results = [classify(str(t), str(b)) for t, b in zip(df_filtered['新聞標題'], df_filtered['新聞內文'])]
+tier_ok = pd.Series([r['tier'] != '排除' for r in cls_results], index=df_filtered.index)
+
+keep_mask = (title_hit | content_hit | no_content | tier_ok) & ~title_bad
 
 print(f'🎯 內文篩選：{len(df_filtered)} 筆 → 保留 {keep_mask.sum()} 筆')
 print(f'   標題命中 {title_hit.sum()}｜內文命中 {content_hit.sum()}｜'
@@ -333,7 +338,29 @@ df_filtered = df_filtered[keep_mask].copy()
 print('   保留後各來源筆數：')
 print(df_filtered['來源網站'].value_counts().to_string())
 
-df_filtered = df_filtered[['發布日期', '來源網站', '新聞標題', '新聞內文', '新聞連結']]
+# ---- 情報篩選層：標上 大類／子主題／次要子主題／等級（建議收、備選）----
+df_filtered = df_filtered.copy()
+df_filtered['大類'] = ''
+df_filtered['子主題'] = ''
+df_filtered['次要子主題'] = ''
+df_filtered['等級'] = ''
+df_filtered['_day'] = df_filtered['發布日期'].astype(str).str[:10]
+for day, grp in df_filtered.groupby('_day'):
+    items = [(r['新聞標題'], str(r['新聞內文']), idx) for idx, r in grp.iterrows()]
+    picked, backup = pick_daily(items)
+    for label, lst in (('建議收', picked), ('備選', backup)):
+        for it, _r in lst:
+            df_filtered.at[it[2], '等級'] = label
+for idx, r in df_filtered.iterrows():
+    c = classify(str(r['新聞標題']), str(r['新聞內文']))
+    df_filtered.at[idx, '大類'] = c['bucket']
+    df_filtered.at[idx, '子主題'] = c['topic']
+    df_filtered.at[idx, '次要子主題'] = c['topic2'] or ''
+n_pick = (df_filtered['等級'] == '建議收').sum(); n_bk = (df_filtered['等級'] == '備選').sum()
+print(f'🧭 情報篩選層：建議收 {n_pick} 則｜備選 {n_bk} 則')
+
+df_filtered = df_filtered[['發布日期', '來源網站', '新聞標題', '新聞內文', '新聞連結',
+                           '大類', '子主題', '次要子主題', '等級']]
 
 # ==========================================
 # 8. 讀取試算表舊資料、合併去重、寫回
@@ -350,6 +377,8 @@ else:
     df_old = pd.DataFrame()
 
 df_combined = pd.concat([df_filtered, df_old], ignore_index=True)
+_cols = ['發布日期', '來源網站', '新聞標題', '新聞內文', '新聞連結', '大類', '子主題', '次要子主題', '等級']
+df_combined = df_combined[_cols + [c for c in df_combined.columns if c not in _cols]]
 df_combined.drop_duplicates(subset=['新聞連結'], keep='first', inplace=True)
 
 if '發布日期' in df_combined.columns:
