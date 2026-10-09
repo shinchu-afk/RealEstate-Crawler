@@ -26,6 +26,17 @@ NEG_RULES = {
     "住宅導購與個別社區": (r"買房|換屋|購屋|看屋|選屋|首購|小宅|大坪數|字頭|坪數|社區|生活圈|店長|店主任|法拍|拍賣", -1.2),
     "純科技/個股消息": (r"AI伺服器|伺服器|晶片|機器人|鴻海|聯發科|蘋果|iPhone|AirPods|手機|筆電|記憶體|資安|營收|法說|財報|EPS|股價|目標價|外資|法人", -1.2),
 }
+# 一票否決：外交／元首互動、外國央行與貨幣政策（Morning 判定不該收）。命中就不進建議收，也不進備選
+VETO_RULES = {
+    "外交與元首互動": r"接見|邦交|友邦|(?<!聯)外交|國家元首|國事訪問|國王|大使館|刑事司法互助",
+    "中國央行與人民幣政策": r"中國人行|人民銀行|中國央行|人行(?!道|天橋)|央視評論|人民幣匯率",
+}
+_VETO = {k: re.compile(p) for k, p in VETO_RULES.items()}
+
+# 國外消息把關：標題出現外國人事地時，必須同時有「台灣連結」或「產業/經濟影響」字眼才收；否則視為與本產業無直接立即關聯
+_FOREIGN = re.compile(r"中國|大陸|中共|北京|美國|美方|白宮|川普|習近平|普丁|聯準會|日本|韓國|北韓|歐洲|歐盟|俄羅斯|烏克蘭|以色列|伊朗|中東|英國|德國|法國|印度|新加坡|香港|澳洲|加拿大|泰國|越南|非洲|拉美|墨西哥|巴西|史瓦帝尼|友邦")
+_TW_LINK = re.compile(r"台灣|我國|國內|台北|新北|桃園|台中|台南|高雄|新竹|北士|洲美|台廠|台商|台企|台鏈|台積|台美|在台|來台|赴台|台經院|中經院|國發會|經濟部|財政部|央行|金管會|政院|內政部|台泥|台塑|友達|聯電")
+_IMPACT = re.compile(r"關稅|出口|外銷|進口|油價|物價|通膨|GDP|經濟成長|景氣|供應鏈|擴產|設廠|新廠|廠|投資|處分|資產|生產|碳|CBAM|不動產|房地產|房市|房價|土地|商辦|REIT|營建|租金|倉儲|物流|晶圓|半導體|AI|算力|資料中心|缺電|電價|能源|升息|降息|營收|併購|收購|募資|談生意")
 _POS = {k: (re.compile(p, re.I), w, b) for k, (p, w, b) in POS_RULES.items()}
 _NEG = {k: (re.compile(p, re.I), w) for k, (p, w) in NEG_RULES.items()}
 # 子主題（依 Morning 的歸類）：
@@ -96,8 +107,13 @@ def classify(title, body=""):
     bucket = "經濟與政府" if bucket_score["經濟與政府"] > bucket_score["交易與分析"] else "交易與分析"
     topic, topic2 = _cross(title, _topic(title))
     bucket = BUCKET_OF_TOPIC.get(topic, bucket)   # 大類由子主題決定；其他沿用關鍵字判斷
+    veto = [k for k, r in _VETO.items() if r.search(title)]
+    if _FOREIGN.search(title) and not (_TW_LINK.search(title) or _IMPACT.search(title)):
+        veto.append("國外消息與本產業無直接關聯")
+    if veto:
+        score = min(score, 0.0)
     tier = "必收" if score >= 2.0 else ("次要" if score >= 1.0 else "排除")
-    return {"bucket": bucket, "topic": topic, "topic2": topic2, "tier": tier, "score": round(score, 2),
+    return {"veto": bool(veto), "bucket": bucket, "topic": topic, "topic2": topic2, "tier": tier, "score": round(score, 2),
             "pos": list(pos), "neg": list(neg)}
 
 # 每天名額：兩大類各自最多 15 則（比人工日報的實際量多留空間，避免漏挑）（人工日報統計：政府政策平均 4.3、最多 9；市場動態平均 6.3、最多 14）
@@ -122,6 +138,8 @@ def pick_daily(items, quota=QUOTA, total=DAILY_TOTAL):
         if any(SequenceMatcher(None, key, k).ratio() >= 0.55 for k in seen):
             continue                          # 同一事件不同標題
         seen.append(key)
+        if r["veto"]:
+            continue                              # 一票否決：連備選都不放
         if r["tier"] != "排除" and cnt[r["bucket"]] < quota[r["bucket"]]:
             cnt[r["bucket"]] += 1; picked.append((it, r))
         else:
