@@ -95,10 +95,18 @@ BOILERPLATE_MARKERS = [
     '本站元件所提供之金融資訊',
 ]
 
+# 出現這些字樣：該行與其後所有行都刪掉（自由地產天下文末的 App 廣告＋推薦文章標題）
+TAIL_MARKERS = ['現在用APP看新聞', '保證天天中獎']
+
 def clean_body(text) -> str:
     if not isinstance(text, str) or not text:
         return text if isinstance(text, str) else ''
-    keep = [ln for ln in text.split('\n') if ln.strip() and not any(k in ln for k in BOILERPLATE_MARKERS)]
+    keep = []
+    for ln in text.split('\n'):
+        if any(t in ln for t in TAIL_MARKERS):
+            break                      # 這行之後是 App 廣告與「推薦閱讀」標題，整段不要
+        if ln.strip() and not any(k in ln for k in BOILERPLATE_MARKERS):
+            keep.append(ln)
     return '\n'.join(keep)
 
 # ==========================================
