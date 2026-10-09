@@ -6,6 +6,7 @@ from bs4 import BeautifulSoup
 import gspread
 import pandas as pd
 import requests
+import xml.etree.ElementTree as ET
 from news_filter import classify, pick_daily
 
 # curl_cffi 為選用：有安裝就在被 Cloudflare 擋（403）時自動改用它重試
@@ -237,6 +238,51 @@ def harvest_ctee_links(seed_urls: list, channel_name: str, code_prefix: str = '4
     print(f'   ✅ 取得 {len(news_list)} 則')
     return news_list
 
+def parse_ctee_live(path: str, channel_name: str) -> list:
+    """工商時報「即時新聞」各版面；列表頁被擋（403）或沒東西時，改抓該版面的 RSS（最新 15 則）。
+    兩者都失敗只會略過並印出原因，不會讓整支程式出錯。"""
+    news_list = []
+    seen = set()
+    print(f'📰 正在抓取 工商時報即時 ({channel_name})...')
+    try:
+        status, text = fetch(f'https://www.ctee.com.tw/livenews/{path}')
+        if status == 200:
+            soup = BeautifulSoup(text, 'html.parser')
+            for a in soup.find_all('a', href=True):
+                href = a['href']
+                if '/news/' not in href or not re.search(r'-\d{6}(?:\?|$)', href):
+                    continue
+                full_url = clean_url(href if href.startswith('http') else f'https://www.ctee.com.tw{href}')
+                title = a.get('title') or a.get_text(strip=True)
+                if full_url in seen or not title or len(title) <= 6:
+                    continue
+                seen.add(full_url)
+                news_list.append({'來源網站': f'工商時報 - {channel_name}',
+                                  '新聞標題': re.sub(r'\s+', ' ', title).strip(),
+                                  '新聞連結': full_url})
+        else:
+            print(f'   ⚠️ 列表頁 HTTP {status}{"（Cloudflare 驗證）" if is_cloudflare_block(status, text) else ""}')
+        if not news_list:
+            status2, text2 = fetch(f'https://www.ctee.com.tw/rss_web/livenews/{path}')
+            if status2 == 200:
+                root = ET.fromstring(text2.encode('utf-8'))
+                for item in root.iter('item'):
+                    title = (item.findtext('title') or '').strip()
+                    link = clean_url((item.findtext('link') or '').strip())
+                    if link and title and len(title) > 6 and link not in seen:
+                        seen.add(link)
+                        news_list.append({'來源網站': f'工商時報 - {channel_name}',
+                                          '新聞標題': re.sub(r'\s+', ' ', title),
+                                          '新聞連結': link})
+                print(f'   ↪ 改用 RSS')
+            else:
+                print(f'   ⚠️ RSS 也失敗 HTTP {status2}，本版略過')
+        print(f'   ✅ 取得 {len(news_list)} 則')
+    except Exception as e:
+        print(f'   ❌ 工商時報即時 {channel_name} 解析失敗：{e}')
+    time.sleep(1)
+    return news_list
+
 def parse_udn_news(url: str, channel_name: str) -> list:
     news_list = []
     print(f'📰 正在抓取 經濟日報 ({channel_name})...')
@@ -271,6 +317,10 @@ ctee_home_house = parse_ctee_news('https://www.ctee.com.tw/', '房市(首頁)', 
 all_raw_news.extend(ctee_home_house)
 all_raw_news.extend(harvest_ctee_links([n['新聞連結'] for n in ctee_home_house], '房市(延伸)'))
 all_raw_news.extend(parse_ctee_news('https://www.ctee.com.tw/policy', '要聞'))
+# 工商時報即時新聞各版面（2026-10 新增，補抓金融、產業、證券、稅法等）
+for _path, _name in [('policy', '即時要聞'), ('finance', '即時金融'), ('industry', '即時產業'),
+                     ('stock', '即時證券'), ('p-tax', '即時稅法'), ('house', '即時房市')]:
+    all_raw_news.extend(parse_ctee_live(_path, _name))
 all_raw_news.extend(parse_udn_news('https://money.udn.com/money/cate/5593', '房產焦點'))
 all_raw_news.extend(parse_udn_news('https://money.udn.com/money/cate/5591', '產業'))
 
