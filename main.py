@@ -8,6 +8,7 @@ import pandas as pd
 import requests
 import xml.etree.ElementTree as ET
 from news_filter import classify, pick_daily
+from doc_writer import write_to_daily_doc
 
 # curl_cffi 為選用：有安裝就在被 Cloudflare 擋（403）時自動改用它重試
 try:
@@ -83,6 +84,22 @@ def is_cloudflare_block(status: int, text: str) -> bool:
 
 def clean_url(url: str) -> str:
     return url.split('?')[0]
+
+# 經濟日報（聯合報系）頁面的固定雜訊：整行含下列字樣就刪掉
+BOILERPLATE_MARKERS = [
+    '系統會依照您的裝置自動切換深淺模式',
+    '聯合報系著作權所有',
+    '歡迎用「轉貼」或「分享」的方式轉傳文章連結',
+    '此為訂戶獨享',
+    '本站使用元件之台股行情',
+    '本站元件所提供之金融資訊',
+]
+
+def clean_body(text) -> str:
+    if not isinstance(text, str) or not text:
+        return text if isinstance(text, str) else ''
+    keep = [ln for ln in text.split('\n') if ln.strip() and not any(k in ln for k in BOILERPLATE_MARKERS)]
+    return '\n'.join(keep)
 
 # ==========================================
 # 3. 內容萃取器
@@ -388,6 +405,7 @@ for idx, row in df_filtered.iterrows():
                 art_soup = BeautifulSoup(text, 'html.parser')
                 pub_date = extract_real_date(art_soup)
                 content = extract_article_content(art_soup, row['新聞連結'])
+                content = clean_body(content)
                 if len(content) >= 20: break
         except Exception:
             pass
@@ -485,7 +503,17 @@ def label_rows(df):
     return df.drop(columns=['_day'])
 
 df_combined = df_combined.reset_index(drop=True)
+if '新聞內文' in df_combined.columns:
+    df_combined['新聞內文'] = df_combined['新聞內文'].apply(clean_body)   # 舊資料一併清掉雜訊
 df_combined = label_rows(df_combined)
+
+# ---- 自動追加到 @日報 的當月文件（失敗只略過，不影響試算表）----
+if '已入日報' not in df_combined.columns:
+    df_combined['已入日報'] = ''
+df_combined['已入日報'] = df_combined['已入日報'].fillna('')
+_written = write_to_daily_doc(df_combined, creds_dict)
+for _i in _written:
+    df_combined.at[_i, '已入日報'] = time.strftime('%Y-%m-%d')
 print(f'☁️ 準備將 {len(df_combined)} 筆資料同步覆蓋至 Google 試算表...')
 worksheet.clear()
 df_combined = df_combined.fillna('')
