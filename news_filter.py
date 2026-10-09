@@ -54,14 +54,16 @@ _WIN = re.compile(r"得標|標下|拿下|奪標|搶下|奪得|最優申請人|�
 _GOV_SUBJ = re.compile(r"市府|縣府|政院|行政院|財部|財政部|內政部|住都中心|國產署|國土署|交通部|經濟部|經部|科學園區管理局|管理局|工務局|捷運局|地政局|市政府")
 _GOV_ACT = re.compile(r"招商|招標|標售|標租|公告|釋出|啟動|辦理|開標|審議|核定|動工|動土|通車|規劃|劃定|公開")
 
+_GOV_ASSET = re.compile(r"地上權|BOT|聯開|公有地|國有地|國有土地|公辦|招商|招標|標售|標租|公共工程|捷運|科學園區|產業園區|重劃|都更案|危老")
+
 def _cross(title, topic):
     """回傳 (主要子主題, 次要子主題或空字串)"""
     company_did = bool(_COMPANY.search(title) and _ACTION.search(title)) or bool(_WIN.search(title))
     gov_did = bool(_GOV_ACT.search(title) and (_GOV_SUBJ.search(title) or topic == "政府建設"))
     if company_did and topic in ("政府建設", "不動產交易", "其他", "民間投資"):
-        return "民間投資", ("政府建設" if gov_did else "")
+        return "民間投資", ("政府建設" if (gov_did or _GOV_ASSET.search(title)) else "")
     if gov_did and not company_did and topic in ("民間投資", "不動產交易", "其他"):
-        return "政府建設", ""
+        return "政府建設", ("民間投資" if _COMPANY.search(title) else "")
     return topic, ("民間投資" if (topic == "政府建設" and company_did) else "")
 
 def _topic(title):
