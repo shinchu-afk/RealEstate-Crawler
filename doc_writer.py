@@ -58,7 +58,7 @@ def build_block(rows: pd.DataFrame, existing_text: str):
             gs = gs.sort_values(['_t', '_l', '發布日期'])
             add('❱ ' + sec + '\n\n', 'bold')
             for _, r in gs.iterrows():
-                tag = ('〔備選〕' if r['等級'] == '備選' else '') + (f"〔{r['子主題']}〕" if r['子主題'] else '')
+                tag = ('〔備選〕' if r['等級'] == '備選' else '') + (f"〔{r['子主題']}〕" if r['子主題'] and r['子主題'] != '其他' else '')
                 src = str(r['來源網站']).split(' - ')[0]
                 body = str(r['新聞內文'])[:MAX_BODY_CHARS].strip()
                 add(f"{tag}{r['新聞標題']}\n", 'bold')
