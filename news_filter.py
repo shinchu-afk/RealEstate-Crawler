@@ -95,7 +95,11 @@ STRONG = {"官方統計與總經", "政策法規稅制", "土地廠房與產業�
 
 # 排除：好房網（同業房仲媒體）發布的稿件——標題帶好房，或內文有「好房網News／好房網記者…」署名
 _HAOFANG = re.compile(r"好房網?\s*News|好房網[^。\n]{0,12}(?:記者|報導|編輯|／|/)|好房News|【好房")
+# 例外：政府公開招標／標售／招商／地上權等資訊，即使是同業稿，仍保留並歸「政府建設」
+_GOV_TENDER = re.compile(r"公開招標|公開標售|公開標租|招標|標售|標租|招商|地上權|促參|BOT|公有地|國有地|國產署|住都中心|市府|縣府|公辦")
 def is_haofang(title, body=""):
+    if _GOV_TENDER.search(str(title)):
+        return False
     return ("好房" in str(title)) or bool(_HAOFANG.search(str(body)[:3000]))
 
 def classify(title, body=""):
@@ -113,7 +117,7 @@ def classify(title, body=""):
         bucket_score[_POS[k][2]] += w
     bucket = "經濟與政府" if bucket_score["經濟與政府"] > bucket_score["交易與分析"] else "交易與分析"
     topic, topic2 = _cross(title, _topic(title))
-    if _CRE_VIEW.search(title):          # 同業（商仲/CCIM/商用不動產專家）觀點與稿件 → 不動產交易
+    if _CRE_VIEW.search(title) and not _GOV_TENDER.search(title):          # 同業（商仲/CCIM/商用不動產專家）觀點與稿件 → 不動產交易
         topic, topic2 = "不動產交易", ""
     bucket = BUCKET_OF_TOPIC.get(topic, bucket)   # 大類由子主題決定；其他沿用關鍵字判斷
     veto = [k for k, r in _VETO.items() if r.search(title)]
