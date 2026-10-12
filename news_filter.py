@@ -93,6 +93,11 @@ def _topic(title):
             return k
 STRONG = {"官方統計與總經", "政策法規稅制", "土地廠房與產業地產", "公司取得處分資產"}
 
+# 排除：好房網（同業房仲媒體）發布的稿件——標題帶好房，或內文有「好房網News／好房網記者…」署名
+_HAOFANG = re.compile(r"好房網?\s*News|好房網[^。\n]{0,12}(?:記者|報導|編輯|／|/)|好房News|【好房")
+def is_haofang(title, body=""):
+    return ("好房" in str(title)) or bool(_HAOFANG.search(str(body)[:3000]))
+
 def classify(title, body=""):
     pos = {k: w for k, (r, w, b) in _POS.items() if r.search(title)}
     neg = {k: w for k, (r, w) in _NEG.items() if r.search(title)}
@@ -114,6 +119,8 @@ def classify(title, body=""):
     veto = [k for k, r in _VETO.items() if r.search(title)]
     if _FOREIGN.search(title) and not (_TW_LINK.search(title) or _IMPACT.search(title)):
         veto.append("國外消息與本產業無直接關聯")
+    if is_haofang(title, body):
+        veto.append("好房網稿件")
     if veto:
         score = min(score, 0.0)
     tier = "必收" if score >= 2.0 else ("次要" if score >= 1.0 else "排除")
