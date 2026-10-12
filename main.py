@@ -7,7 +7,7 @@ import gspread
 import pandas as pd
 import requests
 import xml.etree.ElementTree as ET
-from news_filter import classify, pick_daily
+from news_filter import classify, pick_daily, is_haofang
 from doc_writer import write_to_daily_doc
 
 # curl_cffi 為選用：有安裝就在被 Cloudflare 擋（403）時自動改用它重試
@@ -456,7 +456,9 @@ if not df_filtered.empty:
     cls_results = [classify(str(t), str(b)) for t, b in zip(df_filtered['新聞標題'], df_filtered['新聞內文'])]
     tier_ok = pd.Series([r['tier'] != '排除' for r in cls_results], index=df_filtered.index)
 
-    keep_mask = (title_hit | content_hit | no_content | tier_ok) & ~title_bad
+    src_bad = pd.Series([is_haofang(t, b) for t, b in zip(df_filtered['新聞標題'], df_filtered['新聞內文'])], index=df_filtered.index)
+    print(f'🚫 好房網稿件排除 {src_bad.sum()} 筆')
+    keep_mask = (title_hit | content_hit | no_content | tier_ok) & ~title_bad & ~src_bad
 
     print(f'🎯 內文篩選：{len(df_filtered)} 筆 → 保留 {keep_mask.sum()} 筆')
     print(f'   標題命中 {title_hit.sum()}｜內文命中 {content_hit.sum()}｜'
