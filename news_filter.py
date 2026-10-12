@@ -34,7 +34,7 @@ VETO_RULES = {
 _VETO = {k: re.compile(p) for k, p in VETO_RULES.items()}
 
 # 國外消息把關：標題出現外國人事地時，必須同時有「台灣連結」或「產業/經濟影響」字眼才收；否則視為與本產業無直接立即關聯
-_FOREIGN = re.compile(r"中國|大陸|中共|北京|美國|美方|白宮|川普|習近平|普丁|聯準會|日本|韓國|北韓|歐洲|歐盟|俄羅斯|烏克蘭|以色列|伊朗|中東|英國|德國|法國|印度|新加坡|香港|澳洲|加拿大|泰國|越南|非洲|拉美|墨西哥|巴西|史瓦帝尼|友邦")
+_FOREIGN = re.compile(r"中國|大陸|中共|北京|美國|美方|白宮|川普|習近平|普丁|聯準會|日本|韓國|北韓|歐洲|歐盟|俄羅斯|烏克蘭|以色列|伊朗|中東|英國|德國|法國|印度|新加坡|香港|澳洲|加拿大|泰國|越南|非洲|拉美|墨西哥|巴西|史瓦帝尼|友邦|利雅德|沙烏地|沙國|葉門|北海道|札幌|東京|大阪|沖繩|曼谷|吉隆坡|峇里|首爾|紐約|倫敦|巴黎|杜拜|襲擊|恐攻|空襲")
 _TW_LINK = re.compile(r"台灣|我國|國內|台北|新北|桃園|台中|台南|高雄|新竹|北士|洲美|台廠|台商|台企|台鏈|台積|台美|在台|來台|赴台|台經院|中經院|國發會|經濟部|財政部|央行|金管會|政院|內政部|台泥|台塑|友達|聯電")
 _IMPACT = re.compile(r"關稅|出口|外銷|進口|油價|物價|通膨|GDP|經濟成長|景氣|供應鏈|擴產|設廠|新廠|廠|投資|處分|資產|生產|碳|CBAM|不動產|房地產|房市|房價|土地|商辦|REIT|營建|租金|倉儲|物流|晶圓|半導體|AI|算力|資料中心|缺電|電價|能源|升息|降息|營收|併購|收購|募資|談生意")
 _POS = {k: (re.compile(p, re.I), w, b) for k, (p, w, b) in POS_RULES.items()}
@@ -66,6 +66,8 @@ _GOV_SUBJ = re.compile(r"市府|縣府|政院|行政院|財部|財政部|內政�
 _GOV_ACT = re.compile(r"招商|招標|標售|標租|公告|釋出|啟動|辦理|開標|審議|核定|動工|動土|通車|規劃|劃定|公開")
 
 _GOV_ASSET = re.compile(r"地上權|BOT|聯開|公有地|國有地|國有土地|公辦|招商|招標|標售|標租|公共工程|捷運|科學園區|產業園區|重劃|都更案|危老")
+
+_CRE_VIEW = re.compile(r"商用不動產|收益型|CCIM|SIOR|商仲|仲量聯行|戴德梁行|高力國際|萊坊|世邦魏理仕|第一太平戴維斯|台灣商仲")
 
 def _cross(title, topic):
     """回傳 (主要子主題, 次要子主題或空字串)"""
@@ -106,6 +108,8 @@ def classify(title, body=""):
         bucket_score[_POS[k][2]] += w
     bucket = "經濟與政府" if bucket_score["經濟與政府"] > bucket_score["交易與分析"] else "交易與分析"
     topic, topic2 = _cross(title, _topic(title))
+    if _CRE_VIEW.search(title):          # 同業（商仲/CCIM/商用不動產專家）觀點與稿件 → 不動產交易
+        topic, topic2 = "不動產交易", ""
     bucket = BUCKET_OF_TOPIC.get(topic, bucket)   # 大類由子主題決定；其他沿用關鍵字判斷
     veto = [k for k, r in _VETO.items() if r.search(title)]
     if _FOREIGN.search(title) and not (_TW_LINK.search(title) or _IMPACT.search(title)):
@@ -118,6 +122,7 @@ def classify(title, body=""):
 
 # 每天名額：兩大類各自最多 15 則（比人工日報的實際量多留空間，避免漏挑）（人工日報統計：政府政策平均 4.3、最多 9；市場動態平均 6.3、最多 14）
 QUOTA = {"經濟與政府": 15, "交易與分析": 15}
+CORE_PER_BUCKET = 6   # 每天每大類「建議收」只標前 6 則（依分數），其餘候選一律標「備選」；總則數不變
 DAILY_TOTAL = 24   # 每天「建議收 + 備選」合計上限；9 月實測平均約 20 則/天（日報人工只挑約 10~11 則，多的是容受空間）
 
 def pick_daily(items, quota=QUOTA, total=DAILY_TOTAL):
@@ -144,5 +149,12 @@ def pick_daily(items, quota=QUOTA, total=DAILY_TOTAL):
             cnt[r["bucket"]] += 1; picked.append((it, r))
         else:
             rest.append((it, r))
-    backup = rest[:max(0, total - len(picked))]
-    return picked, backup
+    backup_extra = rest[:max(0, total - len(picked))]
+    # 聚焦：每大類只有分數最前面 CORE_PER_BUCKET 則維持「建議收」，其餘降為備選（picked 已按分數由高到低）
+    core, demoted, c2 = [], [], {k: 0 for k in quota}
+    for it, r in picked:
+        if c2[r["bucket"]] < CORE_PER_BUCKET:
+            c2[r["bucket"]] += 1; core.append((it, r))
+        else:
+            demoted.append((it, r))
+    return core, demoted + backup_extra
