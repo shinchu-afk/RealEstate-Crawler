@@ -69,7 +69,7 @@ def build_block(rows: pd.DataFrame, existing_text: str):
 
 
 AUTO_START_MONTH = '2026-10'   # 這個月（含）以後才自動寫入；更早月份的日報是人工完成的，不碰
-MAX_AGE_DAYS = 7   # 只補寫最近 7 天發布的新聞；更早的新聞事後被等級複核升級，也不回頭塞進舊日期的日報
+MAX_AGE_DAYS = 3   # 只補寫最近 3 天（爬蟲重新標記的範圍）發布的新聞；更早的新聞事後被等級複核升級，也不回頭塞進舊日期的日報
 
 
 def _write_month(s, df, mask, month_str):
