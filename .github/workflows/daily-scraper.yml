@@ -1,12 +1,15 @@
 name: 每日房地產新聞自動爬蟲
 on:
   schedule:
-    # UTC 00:00~00:55 每5分鐘一次 = 台灣時間 08:00~08:55（共一個小時、12次）
+    # 台灣時間 08 點（主要由 cron-job.org 觸發，這裡是備援）、12:30、16:30 各一次；晚上 21:00 由 cron-job.org 觸發
+    # 一天跑 4 次，是因為各報列表頁只列最新幾十則，一天只抓 1～2 次會漏掉中間發布的新聞
+    # （GitHub 的排程常延遲數小時，所以每次執行前先檢查：2.5 小時內已完整跑過就略過）
     - cron: '*/5 0 * * *'
+    - cron: '30 4,8 * * *'
   workflow_dispatch:
     inputs:
       skip_if_done:
-        description: '今天已成功跑過就略過（cron-job.org 會帶 true；手動執行請維持 false）'
+        description: '2.5 小時內已完整跑過就略過（cron-job.org 會帶 true；手動執行請維持 false）'
         required: false
         default: 'false'
 
@@ -22,18 +25,19 @@ jobs:
   run-scraper:
     runs-on: ubuntu-latest
     steps:
-    - name: 檢查今天（台灣時間）是否已經成功跑過
+    - name: 檢查 2.5 小時內是否已經完整跑過
       id: check
       if: github.event_name == 'schedule' || inputs.skip_if_done == 'true'
       env:
         GH_TOKEN: ${{ github.token }}
       run: |
-        START=$(date -u -d "$(TZ=Asia/Taipei date +%F) 00:00 +0800" +%Y-%m-%dT%H:%M:%SZ)
-        DONE=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow "${{ github.workflow }}" --limit 100 --json conclusion,createdAt --jq "[.[] | select(.conclusion==\"success\" and .createdAt >= \"$START\")] | length")
-        echo "台灣今天已成功執行次數：$DONE"
+        SINCE=$(date -u -d '-150 min' +%Y-%m-%dT%H:%M:%SZ)
+        # 只算「完整跑完」的（超過 90 秒）；被略過的執行約 10 秒，不算
+        DONE=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow "${{ github.workflow }}" --limit 50 --json conclusion,createdAt,startedAt,updatedAt --jq "[.[] | select(.conclusion==\"success\" and .createdAt >= \"$SINCE\" and (((.updatedAt|fromdate) - (.startedAt|fromdate)) > 90))] | length")
+        echo "2.5 小時內完整執行次數：$DONE"
         if [ "$DONE" -gt 0 ]; then
           echo "skip=true" >> "$GITHUB_OUTPUT"
-          echo "今天已經跑過了，這次略過"
+          echo "剛跑過，這次略過"
         fi
 
     - name: 下載程式碼

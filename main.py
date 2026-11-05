@@ -9,6 +9,7 @@ import requests
 import xml.etree.ElementTree as ET
 from news_filter import classify, pick_daily, is_haofang
 from doc_writer import write_to_daily_doc
+from grade_rules import grade_title, CRAWLER_TAG
 
 # curl_cffi 為選用：有安裝就在被 Cloudflare 擋（403）時自動改用它重試
 try:
@@ -33,6 +34,10 @@ EXCLUDE_TITLE = r'(?:驗屋|裝潢|家具|風水|格局|開箱|凶宅|民俗)'
 MIN_CONTENT_HITS = 2
 # 試算表只保留最近幾天的資料；0 = 全部保留
 KEEP_DAYS = 0
+# 等級規則（grade_rules.py）從這天起套用；與 Apps Script 等級複核.gs 的 START_DATE 相同
+GRADE_START_DATE = '2026-10-01'
+# 只有這些台灣時段的執行會寫入 @日報 文件（其他時段只更新試算表，避免日報被切成很多段「補充」）
+DOC_WRITE_HOURS = set(range(6, 12)) | set(range(20, 24))
 
 # ==========================================
 # 1. 安全讀取金鑰並登入 Google Sheets
@@ -523,21 +528,83 @@ def label_rows(df):
         df.at[idx, '大類'] = c['bucket']
         df.at[idx, '子主題'] = c['topic']
         df.at[idx, '次要子主題'] = c['topic2'] or ''
-    print(f"🧭 情報篩選層：重新標記 {len(sub)} 筆｜建議收 {(df['等級']=='建議收').sum()}｜備選 {(df['等級']=='備選').sum()}")
-    return df.drop(columns=['_day'])
+    # 等級規則：AI（pick_daily）的判斷存到「等級_AI原判」，規則結果寫回「等級」；
+    # 依據加上「爬蟲｜」，Apps Script 等級複核.gs 會再用 AI 原判補判擴廠雷達
+    for c in ['等級_AI原判', '等級_依據']:
+        if c not in df.columns:
+            df[c] = ''
+    n_rule = n_chg = 0
+    for idx in sub.index:
+        if str(df.at[idx, '發布日期'])[:10] < GRADE_START_DATE:
+            continue
+        ai = str(df.at[idx, '等級'])
+        lv, tags = grade_title(str(df.at[idx, '新聞標題']), ai)
+        df.at[idx, '等級_AI原判'] = ai
+        df.at[idx, '等級'] = lv
+        df.at[idx, '等級_依據'] = CRAWLER_TAG + ('、'.join(tags) if tags else '維持原判')
+        n_rule += 1
+        n_chg += (lv != ai)
+    print(f"🧭 情報篩選層：重新標記 {len(sub)} 筆（規則複核 {n_rule} 筆、等級變動 {n_chg} 筆）｜"
+          f"建議收 {(df['等級']=='建議收').sum()}｜備選 {(df['等級']=='備選').sum()}")
+    relabeled = set(df.loc[sub.index, '新聞連結'].astype(str))
+    return df.drop(columns=['_day']), relabeled
 
 df_combined = df_combined.reset_index(drop=True)
 if '新聞內文' in df_combined.columns:
     df_combined['新聞內文'] = df_combined['新聞內文'].apply(clean_body)   # 舊資料一併清掉雜訊
-df_combined = label_rows(df_combined)
+df_combined, relabeled_urls = label_rows(df_combined)
 
 # ---- 自動追加到 @日報 的當月文件（失敗只略過，不影響試算表）----
 if '已入日報' not in df_combined.columns:
     df_combined['已入日報'] = ''
 df_combined['已入日報'] = df_combined['已入日報'].fillna('')
-_written = write_to_daily_doc(df_combined, creds_dict)
-for _i in _written:
-    df_combined.at[_i, '已入日報'] = time.strftime('%Y-%m-%d')
+_tw_hour = time.gmtime(time.time() + 8 * 3600).tm_hour
+if _tw_hour in DOC_WRITE_HOURS:
+    _written = write_to_daily_doc(df_combined, creds_dict)
+    for _i in _written:
+        df_combined.at[_i, '已入日報'] = time.strftime('%Y-%m-%d')
+else:
+    print(f'📝 日報：台灣時間 {_tw_hour} 點，本次只更新試算表（早上 6–11 點、晚上 20 點後的執行才寫日報）')
+
+# ---- 寫回前再讀一次試算表：執行期間 Apps Script 寫進來的欄位（標籤、等級複核、雷達）以最新的為準 ----
+# 爬蟲自己負責的欄位用這次的結果；等級三欄只有「這次重新標記」的列用這次的結果
+OWNED_COLS = {'發布日期', '來源網站', '新聞標題', '新聞內文', '新聞連結', '大類', '子主題', '次要子主題', '已入日報'}
+GRADE_COLS = {'等級', '等級_AI原判', '等級_依據'}
+def merge_latest(df, relabeled):
+    try:
+        latest = worksheet.get_all_values()
+    except Exception as e:
+        print(f'⚠️ 重新讀取試算表失敗，直接寫入：{e}')
+        return df
+    if not latest or '新聞連結' not in latest[0]:
+        return df
+    hdr = latest[0]
+    ui = hdr.index('新聞連結')
+    lat = {}
+    for r in latest[1:]:
+        if len(r) > ui:
+            lat[str(r[ui]).split('?')[0]] = r
+    urls = df['新聞連結'].astype(str)
+    n_upd = 0
+    for ci, c in enumerate(hdr):
+        if not c or c in OWNED_COLS:
+            continue
+        if c not in df.columns:
+            df[c] = ''
+        new_vals = []
+        for u, cur in zip(urls, df[c].tolist()):
+            r = lat.get(u)
+            if r is None or ci >= len(r) or (c in GRADE_COLS and u in relabeled):
+                new_vals.append(cur)
+            else:
+                if str(r[ci]) != str(cur if cur is not None else ''):
+                    n_upd += 1
+                new_vals.append(r[ci])
+        df[c] = new_vals
+    print(f'🔄 合併執行期間其他程式寫入的欄位：更新 {n_upd} 格')
+    return df
+
+df_combined = merge_latest(df_combined.fillna(''), relabeled_urls)
 print(f'☁️ 準備將 {len(df_combined)} 筆資料同步覆蓋至 Google 試算表...')
 worksheet.clear()
 df_combined = df_combined.fillna('')
