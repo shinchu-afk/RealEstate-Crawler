@@ -143,6 +143,8 @@ def extract_article_content(art_soup, source_url):
             container = art_soup.find(class_=re.compile(r'article-body|articlebody'))
         elif 'cna.com.tw' in source_url:
             container = art_soup.find(class_=re.compile(r'paragraph|centralContent'))
+        elif 'udn.com' in source_url:
+            container = art_soup.find(class_=re.compile(r'article-content__editor|article-body|story_body'))
         elif 'ettoday.net' in source_url:
             container = art_soup.find(class_=re.compile(r'^story$|e_content|part_area'))
 
@@ -391,6 +393,12 @@ all_raw_news.extend(parse_list_page('https://house.ettoday.net/', 'ETtoday房產
                                     r'(?:house\.ettoday\.net)?/news/\d{6,8}(?:\?|$)', 'https://house.ettoday.net'))
 all_raw_news.extend(parse_udn_news('https://money.udn.com/money/cate/5593', '房產焦點'))
 all_raw_news.extend(parse_udn_news('https://money.udn.com/money/cate/5591', '產業'))
+# 聯合新聞網 房地產（2026-11 新增，補聯合報紙本與地方房市新聞）：最新文章、房產新訊、區域觀測站
+for _url, _name in [('https://house.udn.com/house/rank/newest', '最新'),
+                    ('https://house.udn.com/house/cate/123589', '房產新訊'),
+                    ('https://house.udn.com/house/cate/123590', '區域觀測站')]:
+    all_raw_news.extend(parse_list_page(_url, f'聯合新聞網房地產 - {_name}',
+                                        r'house\.udn\.com/house/story/\d+/\d+', 'https://house.udn.com'))
 
 df_raw = pd.DataFrame(all_raw_news)
 if df_raw.empty:
@@ -398,6 +406,13 @@ if df_raw.empty:
     exit()
 
 df_raw.drop_duplicates(subset=['新聞連結'], keep='first', inplace=True)
+# 聯合報系同一篇文章會同時出現在 money.udn.com（經濟日報）與 house.udn.com，網址不同但文章編號相同：只留先出現的
+def udn_story_id(u):
+    m = re.search(r'udn\.com/.*/story/\d+/(\d+)', str(u))
+    return m.group(1) if m else None
+_ids = df_raw['新聞連結'].map(udn_story_id)
+_dup = _ids.notna() & _ids.duplicated(keep='first')
+df_raw = df_raw[~_dup]
 df_raw.reset_index(drop=True, inplace=True)
 
 # ---- 先讀試算表：已經有內文的新聞不再重抓（大幅縮短執行時間）----
@@ -411,6 +426,11 @@ if existing_data and '新聞連結' in existing_data[0] and '新聞內文' in ex
         if len(_row) > max(_ci, _bi) and len(_row[_bi]) >= 20:
             known_urls.add(str(_row[_ci]).split('?')[0])
 _before = len(df_raw)
+_known_udn = {udn_story_id(u) for u in known_urls} - {None}
+_seen_udn = df_raw['新聞連結'].map(lambda u: (udn_story_id(u) in _known_udn) and str(u).split('?')[0] not in known_urls)
+if _seen_udn.sum():
+    print(f'   聯合報系同篇文章已在試算表（不同網址）：略過 {_seen_udn.sum()} 筆')
+df_raw = df_raw[~_seen_udn]
 df_filtered = df_raw[~df_raw['新聞連結'].isin(known_urls)].copy()
 print(f'📥 列表共 {_before} 筆（去重後），其中 {_before - len(df_filtered)} 筆試算表已有內文、略過；需新抓內文 {len(df_filtered)} 筆')
 if len(df_filtered):
