@@ -398,7 +398,7 @@ for _url, _name in [('https://house.udn.com/house/rank/newest', '最新'),
                     ('https://house.udn.com/house/cate/123589', '房產新訊'),
                     ('https://house.udn.com/house/cate/123590', '區域觀測站')]:
     all_raw_news.extend(parse_list_page(_url, f'聯合新聞網房地產 - {_name}',
-                                        r'house\.udn\.com/house/story/\d+/\d+', 'https://house.udn.com'))
+                                        r'(?:house\.udn\.com)?/house/story/\d+/\d+', 'https://house.udn.com'))
 
 df_raw = pd.DataFrame(all_raw_news)
 if df_raw.empty:
