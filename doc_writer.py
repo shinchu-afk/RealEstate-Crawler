@@ -69,6 +69,7 @@ def build_block(rows: pd.DataFrame, existing_text: str):
 
 
 AUTO_START_MONTH = '2026-10'   # 這個月（含）以後才自動寫入；更早月份的日報是人工完成的，不碰
+MAX_AGE_DAYS = 7   # 只補寫最近 7 天發布的新聞；更早的新聞事後被等級複核升級，也不回頭塞進舊日期的日報
 
 
 def _write_month(s, df, mask, month_str):
@@ -127,6 +128,8 @@ def write_to_daily_doc(df: pd.DataFrame, creds_dict: dict) -> set:
         if '已入日報' in df.columns:
             base_mask &= df['已入日報'].astype(str).isin(['', 'nan'])
         base_mask &= (month_col >= AUTO_START_MONTH) & (month_col <= cur_month)
+        cutoff = time.strftime('%Y-%m-%d', time.gmtime(time.time() + 8 * 3600 - MAX_AGE_DAYS * 86400))
+        base_mask &= df['發布日期'].astype(str).str[:10] >= cutoff
         months = sorted(month_col[base_mask].unique())
         if not months:
             print('📝 日報：沒有需要新增的新聞')
