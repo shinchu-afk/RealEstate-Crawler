@@ -1,0 +1,32 @@
+name: MOPS 連線測試
+
+# 手動執行：測試 GitHub 的伺服器能不能連到公開資訊觀測站（月營收、彙總表、個別財報各一頁）
+on:
+  workflow_dispatch:
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: 測試三種頁面
+        run: |
+          UA="Mozilla/5.0 (Windows NT 10.0; Win64; x64)"
+          probe() {
+            name="$1"; shift
+            code=$(curl -s -o /tmp/out.html -w '%{http_code}' --max-time 40 -A "$UA" "$@")
+            size=$(wc -c < /tmp/out.html)
+            tsmc=$(grep -c '2330\|台積電' /tmp/out.html || true)
+            blocked=$(grep -c -i '頻繁\|Overrun\|CANNOT BE ACCESSED\|安全性考量\|security' /tmp/out.html || true)
+            echo "$name | HTTP $code | $size bytes | 含台積電 $tsmc | 疑似被擋 $blocked"
+            head -c 300 /tmp/out.html | iconv -f big5 -t utf-8 2>/dev/null | tr '\n' ' ' | head -c 300; echo
+            sleep 5
+          }
+          probe "月營收 2026/09 上市" "https://mopsov.twse.com.tw/nas/t21/sii/t21sc03_115_9_0.html"
+          probe "損益彙總 2026Q2 上市" -X POST -H "Content-Type: application/x-www-form-urlencoded" \
+            --data "encodeURIComponent=1&step=1&firstin=1&off=1&isQuery=Y&TYPEK=sii&year=115&season=02" \
+            "https://mopsov.twse.com.tw/mops/web/ajax_t163sb04"
+          probe "個別資產負債 2330 2025Q4" -X POST -H "Content-Type: application/x-www-form-urlencoded" \
+            --data "encodeURIComponent=1&step=1&firstin=1&off=1&queryName=co_id&inpuType=co_id&TYPEK=all&isnew=false&co_id=2330&year=114&season=04" \
+            "https://mopsov.twse.com.tw/mops/web/ajax_t164sb03"
+          probe "新版 MOPS 首頁" "https://mops.twse.com.tw/mops/#/web/home"
