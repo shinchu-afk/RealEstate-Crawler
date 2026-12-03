@@ -37,7 +37,9 @@ KEEP_DAYS = 0
 # 等級規則（grade_rules.py）從這天起套用；與 Apps Script 等級複核.gs 的 START_DATE 相同
 GRADE_START_DATE = '2026-10-01'
 # 只有這些台灣時段的執行會寫入 @日報 文件（其他時段只更新試算表，避免日報被切成很多段「補充」）
-DOC_WRITE_HOURS = set(range(6, 12)) | set(range(20, 24))
+# 2026-12-03 起停用：日報改由 Claude 每天早上挑選後寫入（@日報 當月文件＋總表「Claude精選」分頁），機器人只負責爬蟲與試算表
+# 要恢復機器人寫日報，改回 set(range(6, 12)) | set(range(20, 24))
+DOC_WRITE_HOURS = set()
 # 測試模式：只抓、只印統計，不寫原始分頁、不寫日報、不覆蓋試算表（workflow 手動執行時可勾選）
 DRY_RUN = os.environ.get('DRY_RUN', '').lower() in ('1', 'true', 'yes')
 
