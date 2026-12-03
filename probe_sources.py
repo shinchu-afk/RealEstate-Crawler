@@ -11,4 +11,6 @@ for lst,pat,base in [('https://ec.ltn.com.tw/list/strategy',r'/article/breakingn
         c=s.find(class_=re.compile(r'article-body')) if 'chinatimes' in base else (s.find(attrs={'data-desc':'內文'}) or s.find(class_=re.compile(r'whitecon')))
         txt=' '.join(p.get_text(strip=True) for p in (c.find_all('p') if c else []))
         print('CLASSES |', [ (d.get('class'), len(d.find_all('p'))) for d in s.find_all('div') if len(d.find_all('p', recursive=False))>=3][:5]) if 'ltn' in base else None
+        ps=[p.get_text(strip=True) for p in s.find_all('p') if len(p.get_text(strip=True))>25]
+        print('FALLBACK |', base+l, len(ps), ' / '.join(x[:40] for x in ps[:6]))
         print('ARTICLE |',base+l,'|',r.status_code,'|',metas,'| 內文',len(txt),'|',txt[:60])
