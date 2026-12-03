@@ -10,6 +10,7 @@ import xml.etree.ElementTree as ET
 from news_filter import classify, pick_daily, is_haofang
 from doc_writer import write_to_daily_doc
 from grade_rules import grade_title, CRAWLER_TAG
+from gemini_tagger import tag_dataframe, TAG_COLS
 
 # curl_cffi 為選用：有安裝就在被 Cloudflare 擋（403）時自動改用它重試
 try:
@@ -662,6 +663,12 @@ if '新聞內文' in df_combined.columns:
     df_combined['新聞內文'] = df_combined['新聞內文'].apply(clean_body)   # 舊資料一併清掉雜訊
 df_combined, relabeled_urls = label_rows(df_combined)
 
+# ---- Gemini 基礎標註（只加欄位、不刪任何一則；失敗不影響試算表）----
+try:
+    df_combined, _g_n = tag_dataframe(df_combined, max_rows=int(os.environ.get('GEMINI_MAX_ROWS', '400') or 400), dry_run=DRY_RUN)
+except Exception as e:
+    print(f'⚠️ Gemini 標註失敗（略過）：{e}')
+
 if DRY_RUN:
     print('🧪 測試模式結束：不寫日報、不覆蓋試算表。')
     raise SystemExit(0)
@@ -680,7 +687,7 @@ else:
 
 # ---- 寫回前再讀一次試算表：執行期間 Apps Script 寫進來的欄位（標籤、等級複核、雷達）以最新的為準 ----
 # 爬蟲自己負責的欄位用這次的結果；等級三欄只有「這次重新標記」的列用這次的結果
-OWNED_COLS = {'發布日期', '來源網站', '新聞標題', '新聞內文', '新聞連結', '大類', '子主題', '次要子主題', '已入日報'}
+OWNED_COLS = {'發布日期', '來源網站', '新聞標題', '新聞內文', '新聞連結', '大類', '子主題', '次要子主題', '已入日報'} | set(TAG_COLS)
 GRADE_COLS = {'等級', '等級_AI原判', '等級_依據'}
 def merge_latest(df, relabeled):
     try:
@@ -718,6 +725,13 @@ def merge_latest(df, relabeled):
 
 df_combined = merge_latest(df_combined.fillna(''), relabeled_urls)
 print(f'☁️ 準備將 {len(df_combined)} 筆資料同步覆蓋至 Google 試算表...')
+try:
+    _need = len(df_combined.columns) - worksheet.col_count
+    if _need > 0:
+        worksheet.add_cols(_need)
+        print(f'➕ 試算表增加 {_need} 欄')
+except Exception as e:
+    print(f'⚠️ 檢查欄數失敗：{e}')
 worksheet.clear()
 df_combined = df_combined.fillna('')
 data_to_write = [df_combined.columns.values.tolist()] + df_combined.values.tolist()

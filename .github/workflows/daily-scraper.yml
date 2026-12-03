@@ -67,6 +67,7 @@ jobs:
       if: steps.check.outputs.skip != 'true'
       env:
         GCP_CREDENTIALS: ${{ secrets.GCP_CREDENTIALS }}
+        GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         DRY_RUN: ${{ inputs.dry_run }}
         BACKFILL_FROM: ${{ inputs.backfill_from }}
       run: python main.py
