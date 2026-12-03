@@ -152,7 +152,7 @@ def extract_article_content(art_soup, source_url):
         elif 'chinatimes.com' in source_url:
             container = art_soup.find(class_=re.compile(r'article-body'))
         elif 'ec.ltn.com.tw' in source_url:
-            container = art_soup.find(class_=re.compile(r'^text$|whitecon'))
+            container = art_soup.find(attrs={'data-desc': '內文'}) or art_soup.find(class_=re.compile(r'whitecon'))
 
         valid_texts = []
         if container:
