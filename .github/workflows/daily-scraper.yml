@@ -12,6 +12,10 @@ on:
         description: '2.5 小時內已完整跑過就略過（cron-job.org 會帶 true；手動執行請維持 false）'
         required: false
         default: 'false'
+      dry_run:
+        description: '測試模式：只抓、只印統計，不寫試算表與日報'
+        required: false
+        default: 'false'
 
 permissions:
   actions: read
@@ -59,4 +63,5 @@ jobs:
       if: steps.check.outputs.skip != 'true'
       env:
         GCP_CREDENTIALS: ${{ secrets.GCP_CREDENTIALS }}
+        DRY_RUN: ${{ inputs.dry_run }}
       run: python main.py

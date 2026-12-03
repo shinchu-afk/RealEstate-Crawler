@@ -38,6 +38,8 @@ KEEP_DAYS = 0
 GRADE_START_DATE = '2026-10-01'
 # 只有這些台灣時段的執行會寫入 @日報 文件（其他時段只更新試算表，避免日報被切成很多段「補充」）
 DOC_WRITE_HOURS = set(range(6, 12)) | set(range(20, 24))
+# 測試模式：只抓、只印統計，不寫原始分頁、不寫日報、不覆蓋試算表（workflow 手動執行時可勾選）
+DRY_RUN = os.environ.get('DRY_RUN', '').lower() in ('1', 'true', 'yes')
 
 # ==========================================
 # 1. 安全讀取金鑰並登入 Google Sheets
@@ -147,6 +149,10 @@ def extract_article_content(art_soup, source_url):
             container = art_soup.find(class_=re.compile(r'article-content__editor|article-body|story_body'))
         elif 'ettoday.net' in source_url:
             container = art_soup.find(class_=re.compile(r'^story$|e_content|part_area'))
+        elif 'chinatimes.com' in source_url:
+            container = art_soup.find(class_=re.compile(r'article-body'))
+        elif 'ec.ltn.com.tw' in source_url:
+            container = art_soup.find(class_=re.compile(r'^text$|whitecon'))
 
         valid_texts = []
         if container:
@@ -400,6 +406,31 @@ for _url, _name in [('https://house.udn.com/house/rank/newest', '最新'),
     all_raw_news.extend(parse_list_page(_url, f'聯合新聞網房地產 - {_name}',
                                         r'(?:house\.udn\.com)?/house/story/\d+/\d+', 'https://house.udn.com'))
 
+# ---- 2026-12 補漏：對照 11 月人工日報，補上沒在爬的媒體與版面（各網址都先用 source-probe 測過能連）----
+# 工商時報：紙本房市版、即時科技、即時總覽（列表頁不能翻頁，只能多加版面）
+all_raw_news.extend(parse_ctee_news('https://www.ctee.com.tw/house', '房市(紙本)'))
+for _path, _name in [('tech', '即時科技'), ('global', '即時總覽')]:
+    all_raw_news.extend(parse_ctee_live(_path, _name))
+# 經濟日報：全站「即時新聞」前 3 頁（涵蓋所有分類），再加要聞、國際、金融
+for _p in (1, 2, 3):
+    all_raw_news.extend(parse_udn_news(f'https://money.udn.com/rank/newest/1001/0/{_p}', f'最新(第{_p}頁)'))
+for _cate, _name in [('10846', '要聞'), ('5588', '國際'), ('12017', '金融')]:
+    all_raw_news.extend(parse_udn_news(f'https://money.udn.com/money/cate/{_cate}', _name))
+# 自由財經（ec.ltn.com.tw）：首頁、財經政策、國際財經、證券產業
+for _url, _name in [('https://ec.ltn.com.tw/', '首頁'),
+                    ('https://ec.ltn.com.tw/list/strategy', '財經政策'),
+                    ('https://ec.ltn.com.tw/list/international', '國際財經'),
+                    ('https://ec.ltn.com.tw/list/securities', '證券產業')]:
+    all_raw_news.extend(parse_list_page(_url, f'自由財經 - {_name}',
+                                        r'(?:ec\.ltn\.com\.tw)?/article/(?:breakingnews|paper)/\d+', 'https://ec.ltn.com.tw'))
+# 中時新聞網：財經即時、財經總覽（含紙本財經）前 3 頁
+all_raw_news.extend(parse_list_page('https://www.chinatimes.com/realtimenews/260410?chdtv', '中時新聞網 - 財經即時',
+                                    r'(?:www\.chinatimes\.com)?/realtimenews/\d{14}-\d{6}', 'https://www.chinatimes.com'))
+for _p in (1, 2, 3):
+    all_raw_news.extend(parse_list_page(f'https://www.chinatimes.com/money/total?page={_p}&chdtv', '中時新聞網 - 財經總覽',
+                                        r'(?:www\.chinatimes\.com)?/(?:realtimenews|newspapers)/\d{14}-\d{6}',
+                                        'https://www.chinatimes.com'))
+
 df_raw = pd.DataFrame(all_raw_news)
 if df_raw.empty:
     print('⚠️ 未抓取到新資料。')
@@ -425,8 +456,32 @@ if existing_data and '新聞連結' in existing_data[0] and '新聞內文' in ex
     for _row in existing_data[1:]:
         if len(_row) > max(_ci, _bi) and len(_row[_bi]) >= 20:
             known_urls.add(str(_row[_ci]).split('?')[0])
+# ---- 原始資料分頁：每次抓到的新聞（不論有沒有通過篩選）都記一筆，之後調整篩選規則時有完整資料可以回頭看 ----
+RAW_TAB = '原始_全部抓到'
+RAW_HEADER = ['抓取時間', '發布日期', '來源網站', '新聞標題', '新聞連結', '篩選結果', '未入選原因', '內文前300字']
+raw_ws = None
+try:
+    _sh = worksheet.spreadsheet
+    try:
+        raw_ws = _sh.worksheet(RAW_TAB)
+    except gspread.exceptions.WorksheetNotFound:
+        if DRY_RUN:
+            raise RuntimeError('測試模式不建立新分頁')
+        raw_ws = _sh.add_worksheet(title=RAW_TAB, rows=1000, cols=len(RAW_HEADER))
+        raw_ws.append_row(RAW_HEADER, value_input_option='RAW')
+        print(f'🆕 已建立分頁「{RAW_TAB}」')
+    # 原始分頁裡已有內文的連結，也不用再抓（未入選的新聞不必每次重抓內文、重新判斷）
+    _raw_links = raw_ws.col_values(5)[1:]
+    _raw_body = raw_ws.col_values(8)[1:]
+    _raw_known = {str(u).split('?')[0] for u, b in zip(_raw_links, _raw_body + [''] * len(_raw_links)) if len(b) >= 20}
+    print(f'📒 原始分頁已有 {len(_raw_links)} 筆（其中 {len(_raw_known)} 筆有內文，略過不重抓）')
+    known_urls |= _raw_known
+except Exception as e:
+    print(f'⚠️ 原始分頁讀取失敗，本次不寫原始資料：{e}')
+    raw_ws = None
+
 _before = len(df_raw)
-_known_udn = {udn_story_id(u) for u in known_urls} - {None}
+_known_udn ={udn_story_id(u) for u in known_urls} - {None}
 _seen_udn = df_raw['新聞連結'].map(lambda u: (udn_story_id(u) in _known_udn) and str(u).split('?')[0] not in known_urls)
 if _seen_udn.sum():
     print(f'   聯合報系同篇文章已在試算表（不同網址）：略過 {_seen_udn.sum()} 筆')
@@ -488,6 +543,34 @@ if not df_filtered.empty:
     print(f'🎯 內文篩選：{len(df_filtered)} 筆 → 保留 {keep_mask.sum()} 筆')
     print(f'   標題命中 {title_hit.sum()}｜內文命中 {content_hit.sum()}｜'
           f'內文空白保留 {(no_content & ~title_hit & ~content_hit).sum()}｜排除 {title_bad.sum()}')
+
+    # ---- 全部寫進原始分頁（含未入選），附未入選原因 ----
+    if DRY_RUN:
+        print(f'🧪 測試模式：原始分頁不寫入（本次 {len(df_filtered)} 筆，未入選 {len(df_filtered) - int(keep_mask.sum())} 筆）')
+        _miss = df_filtered[~keep_mask]
+        print(_miss['來源網站'].value_counts().to_string())
+        for _t in _miss['新聞標題'].head(40):
+            print('   未入選：', _t)
+    elif raw_ws is not None:
+        try:
+            _now = time.strftime('%Y-%m-%d %H:%M', time.gmtime(time.time() + 8 * 3600))
+            _rows = []
+            for _i, _r in df_filtered.iterrows():
+                if keep_mask[_i]:
+                    _res, _why = '入選', ''
+                elif title_bad[_i]:
+                    _res, _why = '未入選', '標題排除字'
+                elif src_bad[_i]:
+                    _res, _why = '未入選', '好房網稿件'
+                else:
+                    _res, _why = '未入選', '關鍵字與評分都沒過'
+                _rows.append([_now, str(_r['發布日期']), str(_r['來源網站']), str(_r['新聞標題']),
+                              str(_r['新聞連結']), _res, _why, str(_r['新聞內文'] or '')[:300]])
+            if _rows:
+                raw_ws.append_rows(_rows, value_input_option='RAW')
+            print(f'📒 原始分頁新增 {len(_rows)} 筆（入選 {int(keep_mask.sum())}、未入選 {len(_rows) - int(keep_mask.sum())}）')
+        except Exception as e:
+            print(f'⚠️ 原始分頁寫入失敗（不影響主表）：{e}')
 
     df_filtered = df_filtered[keep_mask].copy()
     print('   保留後各來源筆數：')
@@ -573,6 +656,10 @@ df_combined = df_combined.reset_index(drop=True)
 if '新聞內文' in df_combined.columns:
     df_combined['新聞內文'] = df_combined['新聞內文'].apply(clean_body)   # 舊資料一併清掉雜訊
 df_combined, relabeled_urls = label_rows(df_combined)
+
+if DRY_RUN:
+    print('🧪 測試模式結束：不寫日報、不覆蓋試算表。')
+    raise SystemExit(0)
 
 # ---- 自動追加到 @日報 的當月文件（失敗只略過，不影響試算表）----
 if '已入日報' not in df_combined.columns:
