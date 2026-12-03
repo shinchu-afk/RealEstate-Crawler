@@ -1,0 +1,22 @@
+name: 新聞來源連線測試
+
+# 只讀列表頁、印出各來源能不能連、抓到幾則；不寫試算表、不寫日報
+on:
+  workflow_dispatch:
+  push:
+    branches: [probe-sources]
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+      - run: pip install requests curl_cffi
+      - run: python probe_sources.py
