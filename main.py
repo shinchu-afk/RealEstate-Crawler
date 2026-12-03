@@ -100,10 +100,11 @@ BOILERPLATE_MARKERS = [
     '此為訂戶獨享',
     '本站使用元件之台股行情',
     '本站元件所提供之金融資訊',
+    '升級付費方案，即可暢讀',      # 中時新聞網
 ]
 
 # 出現這些字樣：該行與其後所有行都刪掉（自由地產天下文末的 App 廣告＋推薦文章標題）
-TAIL_MARKERS = ['現在用APP看新聞', '保證天天中獎']
+TAIL_MARKERS = ['現在用APP看新聞', '保證天天中獎', '不用抽 不用搶']   # 最後一個是自由財經文末廣告
 
 def clean_body(text) -> str:
     if not isinstance(text, str) or not text:
@@ -152,7 +153,9 @@ def extract_article_content(art_soup, source_url):
         elif 'chinatimes.com' in source_url:
             container = art_soup.find(class_=re.compile(r'article-body'))
         elif 'ec.ltn.com.tw' in source_url:
-            container = art_soup.find(attrs={'data-desc': '內文'}) or art_soup.find(class_=re.compile(r'whitecon'))
+            # 頁面上有好幾個 class="text" 的區塊，取段落最多的那個才是內文
+            _cands = art_soup.find_all('div', class_='text')
+            container = max(_cands, key=lambda d: len(d.find_all('p')), default=None)
 
         valid_texts = []
         if container:
