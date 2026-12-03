@@ -1,5 +1,6 @@
 """把試算表裡「建議收／備選」的新聞，自動追加到 @日報 資料夾的月份文件（例如 2026_Q4_10日報）。
 只動「當月」文件；找不到文件、API 沒開、沒權限，都只會印出原因，不會影響試算表更新。"""
+import os
 import re
 import time
 import pandas as pd
@@ -17,6 +18,15 @@ def doc_name_for(month_str: str) -> str:
     """'2026-10' -> '2026_Q4_10日報'"""
     y, m = month_str.split('-')
     return f"{y}_Q{(int(m) - 1) // 3 + 1}_{m}日報"
+
+
+# 文件不接受、或會被 Docs 自動吃掉的字元：\r（會被併掉，導致長度算錯、整批寫入 HTTP 400）、其他控制字元、私用區、單獨的代理字元
+_BAD_CHARS = re.compile('[\x00-\x08\x0b-\x1f\x7f\u2028\u2029\ufeff\ue000-\uf8ff\ud800-\udfff]')
+
+
+def clean_text(s: str) -> str:
+    s = str(s).replace('\r\n', '\n').replace('\r', '\n')
+    return _BAD_CHARS.sub('', s)
 
 
 def _u16(s: str) -> int:
@@ -37,6 +47,7 @@ def build_block(rows: pd.DataFrame, existing_text: str):
 
     def add(s, style=None):
         nonlocal text
+        s = clean_text(s)
         start = _u16(text)
         text += s
         if style:
@@ -108,8 +119,19 @@ def _write_month(s, df, mask, month_str):
                                          'textStyle': {'bold': True}, 'fields': 'bold'}})
     r = s.post(f'https://docs.googleapis.com/v1/documents/{doc_id}:batchUpdate', json={'requests': reqs})
     if r.status_code != 200:
-        print(f'📝 日報：寫入「{name}」失敗 HTTP {r.status_code}：{r.text[:300]}')
-        return set()
+        # 印出錯誤訊息本身（整段 JSON 會被 GitHub 遮成 ***，看不到原因）
+        try:
+            msg = r.json().get('error', {}).get('message', '')
+        except Exception:
+            msg = r.text[:300]
+        print(f'📝 日報：寫入「{name}」失敗 HTTP {r.status_code}：{msg.replace("{", "(").replace("}", ")")}')
+        # 備援：只插入文字、不設粗體，避免一個格式錯誤讓整批新聞都寫不進去
+        r = s.post(f'https://docs.googleapis.com/v1/documents/{doc_id}:batchUpdate', json={'requests': reqs[:1]})
+        if r.status_code != 200:
+            print(f'📝 日報：改用純文字寫入也失敗 HTTP {r.status_code}，{len(new_rows)} 則留到下次')
+            return set()
+        print(f'📝 日報：已改用純文字（無粗體）寫入 {len(new_rows)} 則到「{name}」')
+        return set(todo.index)
     print(f'📝 日報：已寫入 {len(new_rows)} 則到「{name}」')
     return set(todo.index)
 
@@ -129,6 +151,10 @@ def write_to_daily_doc(df: pd.DataFrame, creds_dict: dict) -> set:
             base_mask &= df['已入日報'].astype(str).isin(['', 'nan'])
         base_mask &= (month_col >= AUTO_START_MONTH) & (month_col <= cur_month)
         cutoff = time.strftime('%Y-%m-%d', time.gmtime(time.time() + 8 * 3600 - MAX_AGE_DAYS * 86400))
+        _bf = os.environ.get('BACKFILL_FROM', '').strip()
+        if re.fullmatch(r'\d{4}-\d{2}-\d{2}', _bf):
+            cutoff = min(cutoff, _bf)
+            print(f'📝 日報：補寫模式，從 {_bf} 起還沒寫入的都補上')
         base_mask &= df['發布日期'].astype(str).str[:10] >= cutoff
         months = sorted(month_col[base_mask].unique())
         if not months:

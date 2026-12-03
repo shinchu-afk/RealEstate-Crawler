@@ -12,6 +12,10 @@ on:
         description: '2.5 小時內已完整跑過就略過（cron-job.org 會帶 true；手動執行請維持 false）'
         required: false
         default: 'false'
+      backfill_from:
+        description: '日報補寫起日（YYYY-MM-DD）：這天以後還沒寫進日報的都補上；平常留空'
+        required: false
+        default: ''
       dry_run:
         description: '測試模式：只抓、只印統計，不寫試算表與日報'
         required: false
@@ -64,4 +68,5 @@ jobs:
       env:
         GCP_CREDENTIALS: ${{ secrets.GCP_CREDENTIALS }}
         DRY_RUN: ${{ inputs.dry_run }}
+        BACKFILL_FROM: ${{ inputs.backfill_from }}
       run: python main.py
